@@ -4,8 +4,8 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { PanelLeftClose, PanelLeftOpen, Sun, Moon, LogOut, Menu, X } from 'lucide-react';
-import { apiFetch, setAuthToken } from './api';
+import { PanelLeftClose, PanelLeftOpen, Sun, Moon, LogOut, Menu, X, RefreshCw } from 'lucide-react';
+import { apiFetch, getAuthToken, setAuthToken } from './api';
 import { NAV_ITEMS, NavKey, UserSession, GstRegistration } from './types';
 import { AuthGate } from './components/AuthGate';
 import { DashboardView } from './components/DashboardView';
@@ -13,12 +13,27 @@ import { MastersView } from './components/MastersView';
 import { ImportWizardView } from './components/ImportWizardView';
 import { VerificationViews } from './components/VerificationViews';
 import { ReturnsAndAuditViews } from './components/ReturnsAndAuditViews';
+import { IsdManagementView } from './components/IsdManagementView';
+import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
+import {
+  requestPersistentStorage,
+  syncVaultFromServer,
+  tryHydrateServerFromVault,
+} from './utils/systemVault';
 
 const PERIOD_OPTIONS = [
+  { value: '122026', label: 'Dec 2026 (122026)' },
+  { value: '112026', label: 'Nov 2026 (112026)' },
   { value: '102026', label: 'Oct 2026 (102026)' },
   { value: '092026', label: 'Sep 2026 (092026)' },
-  { value: '112026', label: 'Nov 2026 (112026)' },
   { value: '082026', label: 'Aug 2026 (082026)' },
+  { value: '072026', label: 'Jul 2026 (072026)' },
+  { value: '062026', label: 'Jun 2026 (062026)' },
+  { value: '052026', label: 'May 2026 (052026)' },
+  { value: '042026', label: 'Apr 2026 (042026)' },
+  { value: '012027', label: 'Jan 2027 (012027)' },
+  { value: '022027', label: 'Feb 2027 (022027)' },
+  { value: '032027', label: 'Mar 2027 (032027)' },
 ];
 
 export default function App() {
@@ -35,10 +50,25 @@ export default function App() {
   const [selectedFy, setSelectedFy] = useState('2026-27');
   const [selectedPeriod, setSelectedPeriod] = useState('102026');
 
-  const fetchAuthStatus = async () => {
-    const res = await fetch('/api/auth/status', { credentials: 'same-origin' }).then((r) => r.json());
-    setAuthStatus(res);
-    return res;
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [gatewayAuthRequired, setGatewayAuthRequired] = useState(false);
+
+  const fetchAuthStatus = async (attemptVaultRestore = false) => {
+    setConnectionError(null);
+    try {
+      let res = await apiFetch('/api/auth/status');
+      if (attemptVaultRestore && res?.needsBootstrap) {
+        const hydrated = await tryHydrateServerFromVault();
+        if (hydrated.restored) {
+          res = await apiFetch('/api/auth/status');
+        }
+      }
+      setAuthStatus(res);
+      return res;
+    } catch (err: any) {
+      setConnectionError(err?.message || 'Unable to reach workspace server.');
+      return null;
+    }
   };
 
   const fetchContext = async () => {
@@ -58,26 +88,53 @@ export default function App() {
   };
 
   useEffect(() => {
+    const onGatewayAuth = () => setGatewayAuthRequired(true);
+    window.addEventListener('gst:gateway-auth-required', onGatewayAuth);
+
     (async () => {
-      const status = await fetchAuthStatus();
-      if (!status?.needsBootstrap) {
+      void requestPersistentStorage();
+      const status = await fetchAuthStatus(true);
+      if (status && !status.needsBootstrap) {
         try {
-          const meRes = await fetch('/api/auth/me', { credentials: 'same-origin' });
-          if (meRes.ok) {
-            const meData = await meRes.json();
-            if (meData?.user) setUser(meData.user);
+          const meData = await apiFetch<{ user?: UserSession }>('/api/auth/me');
+          if (meData?.user) {
+            setUser(meData.user);
+            void syncVaultFromServer(getAuthToken());
           }
         } catch {
-          // user remains unauthenticated
+          // user remains unauthenticated or gateway banner is shown
         }
       }
     })();
+
+    return () => {
+      window.removeEventListener('gst:gateway-auth-required', onGatewayAuth);
+    };
   }, []);
 
   useEffect(() => {
     if (user) {
       fetchContext();
+      void syncVaultFromServer(getAuthToken());
     }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        void syncVaultFromServer(getAuthToken());
+      }
+    };
+    const handlePageHide = () => {
+      void syncVaultFromServer(getAuthToken());
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
   }, [user]);
 
   useEffect(() => {
@@ -88,19 +145,65 @@ export default function App() {
 
   if (!authStatus) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-slate-100 dark:bg-slate-950 text-xs text-slate-500">
-        Initializing GST Compliance web workspace...
+      <div className="min-h-screen flex flex-col items-center justify-center gap-3 bg-slate-100 dark:bg-slate-950 text-xs text-slate-600 dark:text-slate-300 px-4">
+        {connectionError ? (
+          <div className="max-w-md p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-3">
+            <div className="font-semibold text-slate-900 dark:text-white">Workspace Connection Interrupted</div>
+            <div className="text-slate-500 dark:text-slate-400">{connectionError}</div>
+            <div className="flex items-center justify-center gap-2">
+              <button
+                type="button"
+                onClick={() => void fetchAuthStatus(true)}
+                className="px-4 py-2 rounded-lg bg-[#0F2942] text-white font-medium"
+              >
+                Reconnect Workspace
+              </button>
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Reload Page</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <span>Initializing GST Compliance web workspace...</span>
+        )}
       </div>
     );
   }
 
   if (!user) {
     return (
-      <AuthGate
-        needsBootstrap={authStatus.needsBootstrap}
-        dataRoot={authStatus.dataRoot}
-        onAuthenticated={(u) => setUser(u)}
-      />
+      <>
+        {gatewayAuthRequired && (
+          <div className="px-4 sm:px-6 py-2.5 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-100">
+            <span>
+              Your web host session expired. Click <strong>Refresh &amp; Reconnect</strong> to resume — your saved data is safe.
+            </span>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Refresh &amp; Reconnect</span>
+            </button>
+          </div>
+        )}
+        <AuthGate
+          needsBootstrap={authStatus.needsBootstrap}
+          dataRoot={authStatus.dataRoot}
+          onAuthenticated={(u) => {
+            setGatewayAuthRequired(false);
+            setUser(u);
+            void fetchAuthStatus(false);
+          }}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -131,7 +234,13 @@ export default function App() {
       return <MastersView masterKey={activeNav as any} onContextUpdated={fetchContext} />;
     }
     if (activeNav === 'import_registers') {
-      return <ImportWizardView selectedGstinId={selectedGstinId} selectedPeriod={selectedPeriod} />;
+      return (
+        <ImportWizardView
+          selectedGstinId={selectedGstinId}
+          selectedPeriod={selectedPeriod}
+          onSelectPeriod={setSelectedPeriod}
+        />
+      );
     }
     if (
       [
@@ -151,6 +260,17 @@ export default function App() {
           viewKey={activeNav as any}
           selectedGstinId={selectedGstinId}
           selectedPeriod={selectedPeriod}
+          onSelectPeriod={setSelectedPeriod}
+        />
+      );
+    }
+    if (activeNav === 'isd_management') {
+      return (
+        <IsdManagementView
+          selectedGstinId={selectedGstinId}
+          selectedPeriod={selectedPeriod}
+          onNavigate={setActiveNav}
+          onContextUpdated={fetchContext}
         />
       );
     }
@@ -326,6 +446,7 @@ export default function App() {
             <span className="hidden md:inline text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
               {user.full_name} · {user.role_name}
             </span>
+            <PWAInstallButton />
             <button
               onClick={() => setDarkMode(!darkMode)}
               title="Toggle Light / Dark Mode"
@@ -335,10 +456,21 @@ export default function App() {
             </button>
             <button
               onClick={async () => {
-                await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+                await syncVaultFromServer(getAuthToken());
+                await fetch('/api/auth/logout', {
+                  method: 'POST',
+                  credentials: 'same-origin',
+                  headers: {
+                    'X-Requested-With': 'GSTComplianceApp',
+                    ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+                  },
+                }).catch(() => {});
                 setAuthToken(null);
                 setUser(null);
-                fetchAuthStatus();
+                setCompanies([]);
+                setGstins([]);
+                setSelectedGstinId(null);
+                await fetchAuthStatus(false);
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
             >
@@ -348,9 +480,36 @@ export default function App() {
           </div>
         </header>
 
+        {/* Gateway Session Expired Recovery Banner */}
+        {gatewayAuthRequired && (
+          <div className="px-4 sm:px-6 py-2.5 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-100">
+            <span>
+              Your web host session expired or updated in the background. Click <strong>Refresh &amp; Reconnect</strong> to resume safely — your local vault and GST data are preserved.
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Refresh &amp; Reconnect</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setGatewayAuthRequired(false)}
+                className="px-2 py-1 text-amber-800 dark:text-amber-200 hover:underline"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Active Module Viewport */}
         <main className="flex-1 p-4 sm:p-6 overflow-y-auto">{renderMainContent()}</main>
       </div>
+      <OfflineIndicator />
     </div>
   );
 }

@@ -10,7 +10,7 @@ import {
   UserPlus,
   FolderOpen,
 } from 'lucide-react';
-import { apiFetch, apiDownload } from '../api';
+import { apiFetch, apiDownload, getAuthToken } from '../api';
 import { formatINR } from '../types';
 import {
   isFolderPickerSupported,
@@ -18,6 +18,7 @@ import {
   getConnectedFolderName,
   saveOutputToConnectedFolder,
 } from '../utils/localFolderSync';
+import { syncVaultFromServer } from '../utils/systemVault';
 
 interface ReturnsAndAuditViewsProps {
   viewKey:
@@ -64,6 +65,11 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
   const [newG1a, setNewG1a] = useState({ original_invoice_number: '', amendment_reason: '', revised_invoice_number: '', original_taxable: '', revised_taxable: '', diff_igst: '0', diff_cgst: '0', diff_sgst: '0' });
   const [newTemplate, setNewTemplate] = useState({ template_name: '', return_type: 'GSTR1', version: '', official_source_url: 'https://www.gst.gov.in/download/returns' });
   const [connectedFolder, setConnectedFolder] = useState<string | null>(getConnectedFolderName());
+  const [rectifyTarget, setRectifyTarget] = useState<any | null>(null);
+  const [rectifyNote, setRectifyNote] = useState('');
+  const [applyStatutoryTax, setApplyStatutoryTax] = useState(true);
+  const [rectifiedGstin, setRectifiedGstin] = useState('');
+  const [gstinExcelFiles, setGstinExcelFiles] = useState<any[]>([]);
 
   const load = async () => {
     setError(null);
@@ -132,7 +138,7 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
     );
   }
 
-  const runPost = async (url: string, body: any, successMsg?: string) => {
+  const runPost = async (url: string, body: any, successMsg?: string): Promise<boolean> => {
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -141,8 +147,10 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
       if (successMsg) setNotice(successMsg);
       await load();
       onContextUpdated();
+      return true;
     } catch (err: any) {
       setError(err.message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -160,16 +168,44 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {viewKey === 'gstr1_preparation' && (
-            <button
-              onClick={() => runPost('/api/gstr1/prepare', { gstinId: selectedGstinId, period: selectedPeriod }, 'GSTR-1 tables independently recomputed from verified sales.')}
-              disabled={busy}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] text-white text-xs font-medium whitespace-nowrap"
-            >
-              <Play className="w-3.5 h-3.5" />
-              <span>Prepare GSTR-1</span>
-            </button>
+            <>
+              <button
+                onClick={() => runPost('/api/gstr1/prepare', { gstinId: selectedGstinId, period: selectedPeriod }, 'GSTR-1 tables independently recomputed from verified sales and GST discounts.')}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 text-xs font-medium whitespace-nowrap"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Prepare Current GSTIN</span>
+              </button>
+              <button
+                onClick={async () => {
+                  setBusy(true);
+                  setError(null);
+                  setNotice(null);
+                  try {
+                    const res = await apiFetch('/api/gstr1/prepare-all', {
+                      method: 'POST',
+                      body: JSON.stringify({ period: selectedPeriod }),
+                    });
+                    setGstinExcelFiles(res.files || []);
+                    setNotice(`Prepared ${(res.files || []).length} GSTIN-wise GSTR-1 Excel file(s) for period ${selectedPeriod}. Download each GSTIN file below.`);
+                    await load();
+                    onContextUpdated();
+                  } catch (err: any) {
+                    setError(err.message);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] text-white text-xs font-medium whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Prepare All GSTINs GSTR-1 Excel Files</span>
+              </button>
+            </>
           )}
           {viewKey === 'gstr3b_preparation' && (
             <button
@@ -183,12 +219,12 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
           )}
           {viewKey === 'audit_exceptions' && (
             <button
-              onClick={() => runPost('/api/audit/run', { gstinId: selectedGstinId, period: selectedPeriod }, 'All 20 AUD-001..AUD-020 cross-verification checks completed.')}
+              onClick={() => runPost('/api/audit/run', { gstinId: selectedGstinId, period: selectedPeriod }, 'All 22 AUD-001..AUD-022 cross-verification checks completed.')}
               disabled={busy}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] text-white text-xs font-medium whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" />
-              <span>Run 20-Point Cross-Verification</span>
+              <span>Run 22-Point Cross-Verification</span>
             </button>
           )}
         </div>
@@ -208,6 +244,108 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
       {/* GSTR-1 Preparation */}
       {viewKey === 'gstr1_preparation' && (
         <div className="space-y-5">
+          {gstinExcelFiles.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-emerald-50/70 dark:bg-emerald-950/30">
+                <div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-white">
+                    GSTIN-Wise Separate GSTR-1 Excel Files (Period {selectedPeriod})
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Each company GSTIN has its own official 9-sheet GSTR-1 Excel workbook saved in <code className="font-mono">output_files/&lt;GSTIN&gt;/{selectedPeriod}/</code>.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setError(null);
+                    try {
+                      const dl = await apiDownload(
+                        `/api/gstr1/download-all-zip?period=${encodeURIComponent(selectedPeriod)}`,
+                        {},
+                        `GSTR1_All_GSTINs_${selectedPeriod}.zip`
+                      );
+                      if (connectedFolder) {
+                        await saveOutputToConnectedFolder(dl.filename, dl.blob);
+                      }
+                    } catch (err: any) {
+                      setError(err.message);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>Download All GSTINs (.zip)</span>
+                </button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
+                      <th className="py-2 px-3">GSTIN</th>
+                      <th className="py-2 px-3">State</th>
+                      <th className="py-2 px-3 text-right">B2B</th>
+                      <th className="py-2 px-3 text-right">CDNR / GST Disc</th>
+                      <th className="py-2 px-3 text-right">Same-GSTIN / Self-Use</th>
+                      <th className="py-2 px-3 text-right">Net GSTR-1 Taxable</th>
+                      <th className="py-2 px-3 text-right">Total Tax</th>
+                      <th className="py-2 px-3">Status</th>
+                      <th className="py-2 px-3 text-right">Excel File</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {gstinExcelFiles.map((f: any) => (
+                      <tr key={f.gstin} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3 font-mono font-semibold">{f.gstin}</td>
+                        <td className="py-2.5 px-3">{f.state_name}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{f.b2bCount}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{f.cdnrCount}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                          {f.sameGstinTransferCount + f.selfConsumptionCount}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(f.netTaxablePaise)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(f.netTaxPaise)}</td>
+                        <td className="py-2.5 px-3">
+                          {f.isDraft ? (
+                            <span className="text-amber-700 dark:text-amber-400 font-medium">
+                              Draft ({f.openCriticalCount} Critical)
+                            </span>
+                          ) : (
+                            <span className="text-emerald-700 dark:text-emerald-400 font-medium">Filing Ready</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              setError(null);
+                              try {
+                                const dl = await apiDownload(
+                                  `/api/workspace-files/download?folder=output_files&path=${encodeURIComponent(f.savedOutputPath)}`,
+                                  {},
+                                  f.filename
+                                );
+                                if (connectedFolder) {
+                                  await saveOutputToConnectedFolder(dl.filename, dl.blob);
+                                }
+                              } catch (err: any) {
+                                setError(err.message);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0F2942] text-white text-[11px] font-medium"
+                          >
+                            <Download className="w-3 h-3" />
+                            <span>{f.filename}</span>
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -223,7 +361,7 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {(data?.tables || []).length === 0 ? (
-                  <tr><td colSpan={7} className="py-8 text-center text-slate-500">Click Prepare GSTR-1 to compute official tables.</td></tr>
+                  <tr><td colSpan={7} className="py-8 text-center text-slate-500">Click Prepare Current GSTIN or Prepare All GSTINs GSTR-1 Excel Files above.</td></tr>
                 ) : (
                   (data?.tables || []).map((t: any) => (
                     <tr key={t.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
@@ -241,9 +379,41 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
             </table>
           </div>
 
+          {((data?.gstDiscounts || []).length > 0 || (data?.commercialDiscounts || []).length > 0 || (data?.internalTransfersAndSelfUse || []).length > 0) && (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+              <div className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="font-semibold text-slate-900 dark:text-white">Table 9B GST Discounts / Credit Notes</div>
+                <div className="mt-1 font-mono text-lg font-bold text-[#0F2942] dark:text-sky-400">
+                  {(data?.gstDiscounts || []).length + (data?.creditNotes || []).length} note(s)
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  Included in GSTR-1 CDNR/CDNUR &amp; reduces net taxable liability.
+                </div>
+              </div>
+              <div className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="font-semibold text-slate-900 dark:text-white">Commercial Discounts Excluded</div>
+                <div className="mt-1 font-mono text-lg font-bold text-slate-700 dark:text-slate-200">
+                  {(data?.commercialDiscounts || []).length} note(s)
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  Non-GST commercial rebates retained for audit only.
+                </div>
+              </div>
+              <div className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="font-semibold text-slate-900 dark:text-white">Same-GSTIN Stock Transfers &amp; Self-Use</div>
+                <div className="mt-1 font-mono text-lg font-bold text-emerald-700 dark:text-emerald-400">
+                  {(data?.internalTransfersAndSelfUse || []).length} document(s)
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1">
+                  Excluded from B2B Table 4A (₹0.00 GST); logged in Table 13 &amp; audit sheet.
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold">
-              Table 12 HSN-Wise Summary (B2B / B2C Split)
+              Table 12 HSN-Wise Summary (B2B / B2C Split — Excludes Same-GSTIN Stock Transfers &amp; Self-Consumption)
             </div>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -277,9 +447,12 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
       {viewKey === 'gstr1a_amendments' && (
         <div className="space-y-4">
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              runPost('/api/gstr1a', { gstinId: selectedGstinId, period: selectedPeriod, ...newG1a }, 'GSTR-1A amendment recorded.');
+              const ok = await runPost('/api/gstr1a', { gstinId: selectedGstinId, period: selectedPeriod, ...newG1a }, 'GSTR-1A amendment recorded.');
+              if (ok) {
+                setNewG1a({ original_invoice_number: '', amendment_reason: '', revised_invoice_number: '', original_taxable: '', revised_taxable: '', diff_igst: '0', diff_cgst: '0', diff_sgst: '0' });
+              }
             }}
             className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-4 gap-3 text-xs"
           >
@@ -346,18 +519,30 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
                 {(data?.tables || []).length === 0 ? (
                   <tr><td colSpan={8} className="py-8 text-center text-slate-500">Click Prepare GSTR-3B to compute Rule 88A liability and cash payment worksheet.</td></tr>
                 ) : (
-                  (data?.tables || []).map((t: any) => (
-                    <tr key={t.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="py-2.5 px-3 font-mono font-semibold">{t.table_code}</td>
-                      <td className="py-2.5 px-3">{t.table_name}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.taxable_paise)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.igst_paise)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.cgst_paise)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.sgst_paise)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{formatINR(t.itc_utilized_paise)}</td>
-                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">{formatINR(t.cash_payable_paise)}</td>
-                    </tr>
-                  ))
+                  (data?.tables || []).map((t: any) => {
+                    const isSubRow = t.table_code === '4(A)(4)' || t.table_code === '4(A)(5)';
+                    return (
+                      <tr
+                        key={t.id}
+                        className={
+                          isSubRow
+                            ? 'bg-slate-50/70 dark:bg-slate-800/30 text-slate-600 dark:text-slate-300'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }
+                      >
+                        <td className={`py-2.5 px-3 font-mono ${isSubRow ? 'pl-6 text-[11px] font-medium' : 'font-semibold'}`}>
+                          {t.table_code}
+                        </td>
+                        <td className="py-2.5 px-3">{t.table_name}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.taxable_paise)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.igst_paise)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.cgst_paise)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(t.sgst_paise)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">{formatINR(t.itc_utilized_paise)}</td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold">{formatINR(t.cash_payable_paise)}</td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -430,12 +615,12 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
         </div>
       )}
 
-      {/* 20-Point Cross-Verification Audit & Permanent Exception Register */}
+      {/* 22-Point Cross-Verification Audit & Permanent Exception Register */}
       {viewKey === 'audit_exceptions' && (
         <div className="space-y-6">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold">
-              Mandatory 20-Point Cross-Verification Matrix (AUD-001 through AUD-020)
+              Mandatory 22-Point Cross-Verification Matrix (AUD-001 through AUD-022)
             </div>
             <table className="w-full text-left border-collapse text-xs">
               <thead>
@@ -469,6 +654,128 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
             </table>
           </div>
 
+          {/* Rectification Drawer/Panel when an exception is selected */}
+          {rectifyTarget && (
+            <div className="p-5 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-800 space-y-4 text-xs">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="px-2 py-0.5 rounded bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300 font-semibold text-[10px]">
+                      {rectifyTarget.severity}
+                    </span>
+                    <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                      Solve &amp; Mark Rectified — {rectifyTarget.exception_code}
+                    </h3>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-300 mt-1">
+                    <strong>Category:</strong> {rectifyTarget.audit_category} · <strong>Invoice:</strong>{' '}
+                    <span className="font-mono">{rectifyTarget.invoice_number}</span> ({rectifyTarget.invoice_date}) ·{' '}
+                    <strong>Party:</strong> {rectifyTarget.party_name || '—'}
+                  </p>
+                  {rectifyTarget.source_filename && (
+                    <p className="text-[11px] text-slate-500 font-mono">
+                      Source File: {rectifyTarget.source_filename} (Row #{rectifyTarget.source_row_number})
+                    </p>
+                  )}
+                </div>
+                <div className="text-right font-mono tabular-nums space-y-0.5">
+                  <div>Booked / Source: <strong>{formatINR(rectifyTarget.original_value_paise)}</strong></div>
+                  <div>Expected Statutory: <strong>{formatINR(rectifyTarget.expected_value_paise)}</strong></div>
+                  <div className="text-red-600 dark:text-red-400 font-bold">
+                    Variance: {formatINR(rectifyTarget.difference_paise)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                <div><strong>Exact Issue:</strong> {rectifyTarget.reason}</div>
+                <div className="text-emerald-700 dark:text-emerald-400">
+                  <strong>Recommended Fix:</strong> {rectifyTarget.corrective_action || 'Verify tax/GSTIN/IRN details, apply correction, and mark Rectified.'}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {rectifyTarget.audit_category === 'AUD-001 Sales Tax' && (
+                  <label className="md:col-span-2 flex items-center gap-2 p-2.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={applyStatutoryTax}
+                      onChange={(e) => setApplyStatutoryTax(e.target.checked)}
+                    />
+                    <span>
+                      <strong>Rectify invoice automatically:</strong> Update invoice IGST/CGST/SGST to match statutory GST ({formatINR(rectifyTarget.expected_value_paise)}) and mark invoice Verified
+                    </span>
+                  </label>
+                )}
+                {rectifyTarget.audit_category === 'GSTIN Validation' && (
+                  <input
+                    placeholder="Enter corrected 15-digit Customer GSTIN (optional)"
+                    maxLength={15}
+                    value={rectifiedGstin}
+                    onChange={(e) => setRectifiedGstin(e.target.value.toUpperCase())}
+                    className="px-3 py-2 font-mono uppercase rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                )}
+                <input
+                  placeholder="Rectification details / Credit-Debit Note or Reference No."
+                  value={rectifyNote}
+                  onChange={(e) => setRectifyNote(e.target.value)}
+                  className={`${rectifyTarget.audit_category === 'GSTIN Validation' ? '' : 'md:col-span-2'} px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950`}
+                />
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRectifyTarget(null)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    await runPost(
+                      `/api/exceptions/${rectifyTarget.id}/resolve`,
+                      {
+                        status: 'Approved explanation',
+                        corrective_action: rectifyNote || rectifyTarget.corrective_action,
+                        supporting_evidence: rectifyNote || 'Reviewed and approved explanation by GST officer',
+                      },
+                      `Exception ${rectifyTarget.exception_code} marked with Approved Explanation.`
+                    );
+                    setRectifyTarget(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-medium"
+                >
+                  Approve Explanation
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    const ok = await runPost(
+                      `/api/exceptions/${rectifyTarget.id}/resolve`,
+                      {
+                        status: 'Corrected',
+                        apply_statutory_tax: rectifyTarget.audit_category === 'AUD-001 Sales Tax' ? applyStatutoryTax : false,
+                        new_customer_gstin: rectifiedGstin || undefined,
+                        corrective_action: rectifyNote || 'Rectified by compliance officer',
+                        supporting_evidence: rectifyNote || (applyStatutoryTax ? 'Statutory GST rate applied to invoice and marked Rectified' : 'Rectified and verified'),
+                      },
+                      `Issue ${rectifyTarget.exception_code} solved and marked Rectified.`
+                    );
+                    if (ok) setRectifyTarget(null);
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-medium"
+                >
+                  Save &amp; Mark Rectified
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
             <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold">
               Permanent Exception Register (Unresolved Critical items block official return export)
@@ -476,58 +783,89 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px]">
-                  <th className="py-2 px-3">ID</th>
+                  <th className="py-2 px-3">Issue &amp; Category</th>
                   <th className="py-2 px-3">Severity</th>
-                  <th className="py-2 px-3">Invoice / Source</th>
-                  <th className="py-2 px-3 text-right">Difference</th>
-                  <th className="py-2 px-3">Reason</th>
+                  <th className="py-2 px-3">Invoice / Party / Source</th>
+                  <th className="py-2 px-3 text-right">Booked vs Expected</th>
+                  <th className="py-2 px-3">Exact Problem &amp; How to Solve</th>
                   <th className="py-2 px-3">Status</th>
-                  <th className="py-2 px-3">Disposition</th>
+                  <th className="py-2 px-3">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {(data?.exceptions || []).length === 0 ? (
                   <tr><td colSpan={7} className="py-8 text-center text-slate-500">No exceptions logged for this GSTIN and period.</td></tr>
                 ) : (
-                  (data?.exceptions || []).map((ex: any) => (
-                    <tr key={ex.id}>
-                      <td className="py-2 px-3 font-mono text-[11px]">{ex.exception_code}</td>
-                      <td className={`py-2 px-3 font-semibold ${ex.severity === 'Critical' ? 'text-red-600' : 'text-amber-600'}`}>
-                        {ex.severity}
-                      </td>
-                      <td className="py-2 px-3">
-                        <div className="font-mono">{ex.invoice_number}</div>
-                        <div className="text-[11px] text-slate-500">{ex.source_filename} #{ex.source_row_number}</div>
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums">{formatINR(ex.difference_paise)}</td>
-                      <td className="py-2 px-3 max-w-xs">{ex.reason}</td>
-                      <td className="py-2 px-3 font-medium">{ex.status}</td>
-                      <td className="py-2 px-3 flex gap-1.5">
-                        <button
-                          onClick={() =>
-                            runPost(`/api/exceptions/${ex.id}/resolve`, {
-                              status: 'Approved explanation',
-                              supporting_evidence: 'Reviewed by GST compliance officer against original invoice',
-                            })
-                          }
-                          className="px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                        >
-                          Approve Explanation
-                        </button>
-                        <button
-                          onClick={() =>
-                            runPost(`/api/exceptions/${ex.id}/resolve`, {
-                              status: 'Resolved',
-                              corrective_action: 'Source correction / credit-debit note posted',
-                            })
-                          }
-                          className="px-2 py-1 text-[11px] rounded bg-[#0F2942] text-white whitespace-nowrap"
-                        >
-                          Mark Resolved
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  (data?.exceptions || []).map((ex: any) => {
+                    const isRectified = ['Resolved', 'Corrected', 'Approved explanation'].includes(ex.status);
+                    return (
+                      <tr key={ex.id} className="align-top">
+                        <td className="py-2.5 px-3">
+                          <div className="font-mono text-[11px] font-semibold">{ex.exception_code}</div>
+                          <div className="text-[11px] text-slate-500">{ex.audit_category}</div>
+                        </td>
+                        <td className={`py-2.5 px-3 font-semibold ${ex.severity === 'Critical' ? 'text-red-600' : 'text-amber-600'}`}>
+                          {ex.severity}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="font-mono font-medium">{ex.invoice_number}</div>
+                          <div className="text-[11px] text-slate-600 dark:text-slate-300">{ex.party_name || '—'} · {ex.invoice_date || '—'}</div>
+                          <div className="text-[11px] text-slate-400 font-mono">{ex.source_filename} #{ex.source_row_number}</div>
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          <div className="text-[11px] text-slate-500">B: {formatINR(ex.original_value_paise)}</div>
+                          <div className="text-[11px] text-slate-500">E: {formatINR(ex.expected_value_paise)}</div>
+                          <div className={`font-semibold ${ex.difference_paise !== 0 ? 'text-red-600 dark:text-red-400' : ''}`}>
+                            Var: {formatINR(ex.difference_paise)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 max-w-md space-y-1">
+                          <div className="text-slate-800 dark:text-slate-200">{ex.reason}</div>
+                          {ex.corrective_action && (
+                            <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                              <strong>Fix:</strong> {ex.corrective_action}
+                            </div>
+                          )}
+                          {ex.supporting_evidence && (
+                            <div className="text-[11px] text-slate-500 italic">
+                              Note: {ex.supporting_evidence}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold ${
+                              ex.status === 'Corrected' || ex.status === 'Resolved'
+                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                                : ex.status === 'Approved explanation'
+                                  ? 'bg-sky-50 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
+                                  : 'bg-red-50 text-red-700 dark:bg-red-950/50 dark:text-red-300 border border-red-200 dark:border-red-800'
+                            }`}
+                          >
+                            {ex.status === 'Corrected' || ex.status === 'Resolved' ? 'Rectified' : ex.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRectifyTarget(ex);
+                              setRectifyNote(ex.supporting_evidence || '');
+                              setApplyStatutoryTax(ex.audit_category === 'AUD-001 Sales Tax');
+                              setRectifiedGstin('');
+                            }}
+                            className={`px-2.5 py-1 text-[11px] rounded font-medium ${
+                              isRectified
+                                ? 'border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100'
+                                : 'bg-[#0F2942] text-white hover:bg-[#163A5F]'
+                            }`}
+                          >
+                            {isRectified ? 'Update Note' : 'Solve & Rectify'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -553,25 +891,112 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
                 )}
               </div>
             </div>
-            {isFolderPickerSupported() && (
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
+                disabled={busy}
                 onClick={async () => {
+                  setBusy(true);
+                  setError(null);
+                  setNotice(null);
                   try {
-                    const res = await connectWorkspaceFolder();
-                    setConnectedFolder(res.name);
-                    setNotice(`Connected PC folder "${res.name}". Generated outputs will also save into ${res.name}/output_files/.`);
+                    const res = await apiFetch('/api/gstr1/prepare-all', {
+                      method: 'POST',
+                      body: JSON.stringify({ period: selectedPeriod }),
+                    });
+                    setGstinExcelFiles(res.files || []);
+                    setNotice(`Prepared ${(res.files || []).length} GSTIN-wise GSTR-1 Excel file(s) in output_files/ for ${selectedPeriod}.`);
+                    await load();
                   } catch (err: any) {
-                    if (err?.name !== 'AbortError') setError(err.message);
+                    setError(err.message);
+                  } finally {
+                    setBusy(false);
                   }
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 font-medium"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0F2942] text-white font-medium"
               >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>{connectedFolder ? `Output Folder: ${connectedFolder}/output_files` : 'Connect PC Output Folder'}</span>
+                <Download className="w-3.5 h-3.5" />
+                <span>Prepare All-GSTIN GSTR-1 Excels</span>
               </button>
-            )}
+              {isFolderPickerSupported() && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await connectWorkspaceFolder();
+                      setConnectedFolder(res.name);
+                      setNotice(`Connected PC folder "${res.name}". Generated outputs will also save into ${res.name}/output_files/.`);
+                    } catch (err: any) {
+                      if (err?.name !== 'AbortError') setError(err.message);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 font-medium"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>{connectedFolder ? `Output Folder: ${connectedFolder}/output_files` : 'Connect PC Output Folder'}</span>
+                </button>
+              )}
+            </div>
           </div>
+
+          {gstinExcelFiles.length > 0 && (
+            <div className="p-4 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-semibold text-slate-900 dark:text-white">
+                  Prepared GSTIN-Wise GSTR-1 Excel Workbooks ({selectedPeriod})
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setError(null);
+                    try {
+                      const dl = await apiDownload(
+                        `/api/gstr1/download-all-zip?period=${encodeURIComponent(selectedPeriod)}`,
+                        {},
+                        `GSTR1_All_GSTINs_${selectedPeriod}.zip`
+                      );
+                      if (connectedFolder) {
+                        await saveOutputToConnectedFolder(dl.filename, dl.blob);
+                      }
+                    } catch (err: any) {
+                      setError(err.message);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-700 text-white text-[11px] font-medium"
+                >
+                  <Archive className="w-3 h-3" />
+                  <span>Download All (.zip)</span>
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {gstinExcelFiles.map((f: any) => (
+                  <button
+                    key={f.gstin}
+                    type="button"
+                    onClick={async () => {
+                      setError(null);
+                      try {
+                        const dl = await apiDownload(
+                          `/api/workspace-files/download?folder=output_files&path=${encodeURIComponent(f.savedOutputPath)}`,
+                          {},
+                          f.filename
+                        );
+                        if (connectedFolder) {
+                          await saveOutputToConnectedFolder(dl.filename, dl.blob);
+                        }
+                      } catch (err: any) {
+                        setError(err.message);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-900 font-mono text-[11px] hover:bg-emerald-50"
+                  >
+                    <Download className="w-3 h-3 text-emerald-700 dark:text-emerald-400" />
+                    <span>{f.filename}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
             {(data?.catalog || []).map((rep: any) => (
@@ -649,13 +1074,18 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
                       <td className="py-2 px-3 font-mono text-[11px] text-slate-500">{f.modifiedAt.slice(0, 19).replace('T', ' ')}</td>
                       <td className="py-2 px-3 text-right">
                         <button
-                          onClick={() =>
-                            apiDownload(
-                              `/api/workspace-files/download?folder=output_files&path=${encodeURIComponent(f.relativePath)}`,
-                              {},
-                              f.filename
-                            )
-                          }
+                          onClick={async () => {
+                            setError(null);
+                            try {
+                              await apiDownload(
+                                `/api/workspace-files/download?folder=output_files&path=${encodeURIComponent(f.relativePath)}`,
+                                {},
+                                f.filename
+                              );
+                            } catch (err: any) {
+                              setError(err.message);
+                            }
+                          }}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] font-medium hover:bg-slate-50 dark:hover:bg-slate-800"
                         >
                           <Download className="w-3 h-3" />
@@ -780,10 +1210,14 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
       {viewKey === 'user_management' && (
         <div className="space-y-5">
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              runPost('/api/users', newUser, `User '${newUser.username}' created with role ${newUser.role_code}.`);
-              setNewUser({ username: '', full_name: '', password: '', role_code: 'GST_REVIEWER' });
+              const createdName = newUser.username;
+              const createdRole = newUser.role_code;
+              const ok = await runPost('/api/users', newUser, `User '${createdName}' created with role ${createdRole}.`);
+              if (ok) {
+                setNewUser({ username: '', full_name: '', password: '', role_code: 'GST_REVIEWER' });
+              }
             }}
             className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-5 gap-3 text-xs items-end"
           >
@@ -895,17 +1329,28 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
                 <div className="p-3 rounded bg-slate-50 dark:bg-slate-800/50 space-y-2 font-mono text-[11px]">
                   <div>Verified SHA-256 · Companies: {restorePreview.manifest.counts.companies} · GSTINs: {restorePreview.manifest.counts.gst_registrations} · Sales: {restorePreview.manifest.counts.sales_invoices}</div>
                   <button
+                    disabled={busy}
                     onClick={async () => {
                       if (!restoreFile) return;
-                      const fd = new FormData();
-                      fd.append('backupFile', restoreFile);
-                      if (backupPass) fd.append('passphrase', backupPass);
-                      await apiFetch('/api/backups/restore', { method: 'POST', body: fd });
-                      setNotice('Database restored cleanly. Reloading context...');
-                      onContextUpdated();
-                      load();
+                      setBusy(true);
+                      setError(null);
+                      setNotice(null);
+                      try {
+                        const fd = new FormData();
+                        fd.append('backupFile', restoreFile);
+                        if (backupPass) fd.append('passphrase', backupPass);
+                        await apiFetch('/api/backups/restore', { method: 'POST', body: fd });
+                        await syncVaultFromServer(getAuthToken());
+                        setNotice('Database restored cleanly. Reloading context...');
+                        onContextUpdated();
+                        await load();
+                      } catch (err: any) {
+                        setError(err.message);
+                      } finally {
+                        setBusy(false);
+                      }
                     }}
-                    className="px-3 py-1.5 rounded bg-amber-600 text-white font-sans font-medium"
+                    className="px-3 py-1.5 rounded bg-amber-600 text-white font-sans font-medium disabled:opacity-50"
                   >
                     Confirm Restore Over Active DB
                   </button>
@@ -936,7 +1381,14 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
                     <td className="py-2 px-3 font-mono text-[11px]">{b.created_at}</td>
                     <td className="py-2 px-3">
                       <button
-                        onClick={() => apiDownload(`/api/backups/download/${b.backup_filename}`, {}, b.backup_filename)}
+                        onClick={async () => {
+                          setError(null);
+                          try {
+                            await apiDownload(`/api/backups/download/${b.backup_filename}`, {}, b.backup_filename);
+                          } catch (err: any) {
+                            setError(err.message);
+                          }
+                        }}
                         className="text-[#0F2942] dark:text-sky-400 hover:underline font-medium"
                       >
                         Download
@@ -954,9 +1406,12 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
       {viewKey === 'government_updates' && (
         <div className="space-y-5">
           <form
-            onSubmit={(e) => {
+            onSubmit={async (e) => {
               e.preventDefault();
-              runPost('/api/gov-templates/register', newTemplate, 'Official government template registered.');
+              const ok = await runPost('/api/gov-templates/register', newTemplate, 'Official government template registered.');
+              if (ok) {
+                setNewTemplate({ template_name: '', return_type: 'GSTR1', version: '', official_source_url: 'https://www.gst.gov.in/download/returns' });
+              }
             }}
             className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-4 gap-3 text-xs items-end"
           >
@@ -1059,16 +1514,20 @@ export const ReturnsAndAuditViews: React.FC<ReturnsAndAuditViewsProps> = ({
           <div className="p-5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
               <CheckCircle2 className="w-4 h-4 text-[#0F2942] dark:text-sky-400" />
-              <span>Web Compliance Workflow Guide</span>
+              <span>Standalone Web App &amp; Compliance Workflow</span>
             </div>
             <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
-              This 30-module GST Compliance Web Application runs directly in your browser with multi-user role permissions, server-side SQLite persistence, and direct browser Excel/PDF/JSON exports.
+              This 30-module GST Compliance Web Application is PWA-enabled and can be installed as a standalone desktop or mobile app (Chrome/Edge: click <strong>Install App</strong> in the top bar or browser address bar; iOS Safari: <strong>Share → Add to Home Screen</strong>).
             </p>
+            <div className="p-3 rounded bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
+              <div className="font-semibold text-slate-800 dark:text-slate-100">Running Outside This Preview (Own Server / PC / Cloud):</div>
+              <div>Export/download the project, install packages with <code className="font-mono">npm install</code>, build with <code className="font-mono">npm run build</code>, and launch with <code className="font-mono">NODE_ENV=production npm start</code> on port 3000 (or any <code className="font-mono">PORT</code>).</div>
+            </div>
             <ol className="list-decimal list-inside space-y-1.5 text-slate-600 dark:text-slate-300 leading-relaxed">
               <li>Configure your organization&apos;s GSTINs, Branches, Customers, Suppliers, and HSN/Rate masters.</li>
               <li>Upload Excel, CSV, or JSON registers in <strong>Import Registers</strong> with duplicate protection.</li>
               <li>Run <strong>Sales Verification</strong>, <strong>GSTR-2B Reconciliation</strong>, <strong>IMS Review</strong>, and <strong>RCM/ITC</strong> checks.</li>
-              <li>Execute the 20-point <strong>Audit &amp; Exceptions</strong> engine (`AUD-001` to `AUD-020`) and clear critical items.</li>
+              <li>Execute the 22-point <strong>Audit &amp; Exceptions</strong> engine (`AUD-001` to `AUD-022`) and clear critical items.</li>
               <li>Prepare and approve <strong>GSTR-1</strong> and <strong>GSTR-3B</strong> (Rule 88A set-off), then download portal files in <strong>Government Export</strong>.</li>
               <li>Create and download encrypted `.zip` snapshots anytime under <strong>Backup &amp; Restore</strong>.</li>
             </ol>

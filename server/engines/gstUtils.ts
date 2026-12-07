@@ -152,3 +152,141 @@ export function getFinancialYearFromDate(dateStr: string): string {
   }
   return `${year - 1}-${String(year % 100).padStart(2, '0')}`;
 }
+
+export function normalizePartyName(name: string | null | undefined): string {
+  return String(name || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildPartyKeys(gstin: string | null | undefined, partyName: string | null | undefined): string[] {
+  const keys: string[] = [];
+  const cleanGstin = String(gstin || '').trim().toUpperCase();
+  if (cleanGstin && cleanGstin.length === 15) {
+    keys.push(`GSTIN:${cleanGstin}`);
+  }
+  const normName = normalizePartyName(partyName);
+  if (normName && normName !== 'B2C CUSTOMER' && normName !== 'UNREGISTERED') {
+    keys.push(`NAME:${normName}`);
+  }
+  return keys;
+}
+
+export function getPrimaryPartyKey(gstin: string | null | undefined, partyName: string | null | undefined): string {
+  const keys = buildPartyKeys(gstin, partyName);
+  return keys[0] || `NAME:${normalizePartyName(partyName) || 'UNKNOWN'}`;
+}
+
+export function matchBranchDepotForSale(
+  branches: Array<{ id: number; branch_code: string; branch_name: string; branch_type: string; state_code?: string; address?: string | null; is_active?: number }>,
+  customerName: string | null | undefined,
+  customerGstin: string | null | undefined,
+  supplierGstin: string | null | undefined
+) {
+  if (!Array.isArray(branches) || branches.length === 0) return null;
+  const custGstinUp = String(customerGstin || '').trim().toUpperCase();
+  const suppGstinUp = String(supplierGstin || '').trim().toUpperCase();
+  // Distinct GSTIN supplies are inter-GSTIN (Sec 25(4)) or external customers, never same-GSTIN branch/depot transfers
+  if (custGstinUp && suppGstinUp && custGstinUp !== suppGstinUp) {
+    return null;
+  }
+
+  const normCust = normalizePartyName(customerName);
+  const compactCust = normCust.replace(/\s+/g, '');
+  if (!normCust) return null;
+
+  for (const b of branches) {
+    if (b.is_active === 0) continue;
+    const normBranch = normalizePartyName(b.branch_name);
+    const compactBranch = normBranch.replace(/\s+/g, '');
+    const normCode = normalizePartyName(b.branch_code);
+    const compactCode = normCode.replace(/\s+/g, '');
+    const normAddr = normalizePartyName(b.address);
+
+    if (
+      (normBranch && (normCust === normBranch || compactCust === compactBranch)) ||
+      (normCode && (normCust === normCode || compactCust === compactCode))
+    ) {
+      return b;
+    }
+    if (normBranch.length >= 4 && (normCust.includes(normBranch) || (compactCust.length >= 4 && normBranch.includes(normCust)))) {
+      return b;
+    }
+    if (normCode.length >= 3 && new RegExp(`(^|\\s)${normCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`).test(normCust)) {
+      return b;
+    }
+    if (normAddr && normAddr.length >= 6 && normCust.includes(normAddr)) {
+      return b;
+    }
+  }
+  return null;
+}
+
+export function resolveSupplyClassification(
+  classification: string,
+  ctx: { sourceTaxablePaise: number; isInterstatePos: boolean; existingIrn?: string | null }
+): {
+  customerCategory: string;
+  supplyCategory: string;
+  isInterstate: number;
+  irnStatus: string;
+} {
+  if (classification === 'SEZWP') {
+    return {
+      customerCategory: 'SEZ',
+      supplyCategory: 'SEZ with Payment of Tax (SEWP)',
+      isInterstate: 1, // IGST Act Sec 7(5)(b): SEZ supply is always inter-state
+      irnStatus: ctx.existingIrn ? 'Active' : 'Pending',
+    };
+  }
+  if (classification === 'SEZWOP') {
+    return {
+      customerCategory: 'SEZ',
+      supplyCategory: 'SEZ without Payment of Tax (SEWOP)',
+      isInterstate: 1,
+      irnStatus: ctx.existingIrn ? 'Active' : 'Pending',
+    };
+  }
+  if (classification === 'Stock Transfer (Same GSTIN)') {
+    return {
+      customerCategory: 'Stock Transfer (Same GSTIN)',
+      supplyCategory: 'Intra-GSTIN Stock Transfer',
+      isInterstate: 0,
+      irnStatus: 'Not Applicable',
+    };
+  }
+  if (classification === 'Self Consumption') {
+    return {
+      customerCategory: 'Self Consumption',
+      supplyCategory: 'Self Consumption',
+      isInterstate: 0,
+      irnStatus: 'Not Applicable',
+    };
+  }
+  if (classification === 'Inter-GSTIN Stock Transfer') {
+    return {
+      customerCategory: 'B2B',
+      supplyCategory: 'Inter-GSTIN Stock Transfer',
+      isInterstate: ctx.isInterstatePos ? 1 : 0,
+      irnStatus: ctx.existingIrn ? 'Active' : 'Pending',
+    };
+  }
+  if (classification === 'B2C') {
+    return {
+      customerCategory: 'B2C',
+      supplyCategory: ctx.sourceTaxablePaise > 10000000 && ctx.isInterstatePos ? 'B2CL' : 'B2CS',
+      isInterstate: ctx.isInterstatePos ? 1 : 0,
+      irnStatus: 'Not Applicable',
+    };
+  }
+  return {
+    customerCategory: 'B2B',
+    supplyCategory: 'B2B',
+    isInterstate: ctx.isInterstatePos ? 1 : 0,
+    irnStatus: ctx.existingIrn ? 'Active' : 'Pending',
+  };
+}
+

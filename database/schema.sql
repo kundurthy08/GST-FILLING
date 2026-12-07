@@ -420,6 +420,47 @@ CREATE TABLE IF NOT EXISTS einvoice_records (
   reconciliation_status TEXT NOT NULL DEFAULT 'Unmatched'
 );
 
+CREATE TABLE IF NOT EXISTS eway_bills (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  gst_registration_id INTEGER NOT NULL REFERENCES gst_registrations(id),
+  import_batch_id INTEGER REFERENCES import_batches(id),
+  return_period TEXT NOT NULL,
+  ewb_no TEXT NOT NULL,
+  ewb_date TEXT NOT NULL,
+  valid_upto TEXT,
+  document_number TEXT NOT NULL,
+  normalized_document_number TEXT NOT NULL,
+  document_date TEXT NOT NULL,
+  document_type TEXT NOT NULL DEFAULT 'INV',
+  supply_type TEXT NOT NULL DEFAULT 'Outward - Supply',
+  from_gstin TEXT NOT NULL,
+  to_gstin TEXT,
+  to_party_name TEXT,
+  hsn_code TEXT,
+  taxable_paise INTEGER NOT NULL DEFAULT 0,
+  igst_paise INTEGER NOT NULL DEFAULT 0,
+  cgst_paise INTEGER NOT NULL DEFAULT 0,
+  sgst_paise INTEGER NOT NULL DEFAULT 0,
+  cess_paise INTEGER NOT NULL DEFAULT 0,
+  total_value_paise INTEGER NOT NULL DEFAULT 0,
+  vehicle_no TEXT,
+  transporter_name TEXT,
+  distance_km INTEGER DEFAULT 0,
+  ewb_status TEXT NOT NULL DEFAULT 'Active',
+  linked_irn TEXT,
+  matched_sales_invoice_id INTEGER REFERENCES sales_invoices(id),
+  matched_discount_id INTEGER REFERENCES discounts(id),
+  matched_stock_transfer_id INTEGER REFERENCES stock_transfers(id),
+  taxable_diff_paise INTEGER NOT NULL DEFAULT 0,
+  tax_diff_paise INTEGER NOT NULL DEFAULT 0,
+  reconciliation_status TEXT NOT NULL DEFAULT 'Unmatched',
+  mismatch_reason TEXT,
+  source_filename TEXT,
+  source_row_number INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE (gst_registration_id, ewb_no)
+);
+
 -- 6. Purchases, GSTR-2B, IMS, ITC & RCM Domain
 CREATE TABLE IF NOT EXISTS purchase_invoices (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

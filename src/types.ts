@@ -17,6 +17,7 @@ export type NavKey =
   | 'gstr2b_reconciliation'
   | 'ims_review'
   | 'itc_verification'
+  | 'isd_management'
   | 'rcm_verification'
   | 'stock_transfer_verification'
   | 'gstr3b_preparation'
@@ -49,12 +50,13 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'sales_verification', label: 'Sales Verification', section: 'Ingestion & Sales' },
   { key: 'discount_verification', label: 'Discount Verification', section: 'Ingestion & Sales' },
   { key: 'purchase_verification', label: 'Purchase Verification', section: 'Purchases & ITC' },
-  { key: 'einvoice_reconciliation', label: 'E-Invoice Reconciliation', section: 'Ingestion & Sales' },
+  { key: 'einvoice_reconciliation', label: 'IRN & E-Way Bill Verification', section: 'Ingestion & Sales' },
   { key: 'gstr1_preparation', label: 'GSTR-1 Preparation', section: 'Returns' },
   { key: 'gstr1a_amendments', label: 'GSTR-1A Amendments', section: 'Returns' },
   { key: 'gstr2b_reconciliation', label: 'GSTR-2B Reconciliation', section: 'Purchases & ITC' },
   { key: 'ims_review', label: 'IMS Review', section: 'Purchases & ITC' },
   { key: 'itc_verification', label: 'ITC Verification', section: 'Purchases & ITC' },
+  { key: 'isd_management', label: 'ISD & GSTR-6 Distribution', section: 'Purchases & ITC' },
   { key: 'rcm_verification', label: 'Reverse Charge Verification', section: 'Purchases & ITC' },
   { key: 'stock_transfer_verification', label: 'Stock Transfer Verification', section: 'Ingestion & Sales' },
   { key: 'gstr3b_preparation', label: 'GSTR-3B Preparation', section: 'Returns' },

@@ -1,3 +1,5 @@
+import { scheduleVaultSync, tryHydrateServerFromVault } from './utils/systemVault';
+
 // In-memory session token management (never persisted to localStorage)
 let authToken: string | null = null;
 
@@ -9,8 +11,56 @@ export function getAuthToken(): string | null {
   return authToken;
 }
 
-export async function apiFetch<T = any>(url: string, options: RequestInit = {}): Promise<T> {
+async function probeApiGateway(): Promise<'ok' | 'html' | 'error'> {
+  try {
+    const res = await fetch('/api/auth/status', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'X-Requested-With': 'GSTComplianceApp' },
+    });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const txt = (await res.text()).trim();
+    if (ct.includes('text/html') || txt.startsWith('<')) return 'html';
+    if (!res.ok) return 'error';
+    JSON.parse(txt);
+    return 'ok';
+  } catch {
+    return 'error';
+  }
+}
+
+function notifyGatewayAuthRequired() {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('gst:gateway-auth-required'));
+  }
+}
+
+async function attemptColdStartVaultRecovery(): Promise<boolean> {
+  try {
+    const statusRes = await fetch('/api/auth/status', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'X-Requested-With': 'GSTComplianceApp' },
+    });
+    if (!statusRes.ok) return false;
+    const ct = (statusRes.headers.get('content-type') || '').toLowerCase();
+    const txt = (await statusRes.text()).trim();
+    if (ct.includes('text/html') || txt.startsWith('<')) {
+      notifyGatewayAuthRequired();
+      return false;
+    }
+    const status = JSON.parse(txt);
+    if (!status?.needsBootstrap) return false;
+    const hydrated = await tryHydrateServerFromVault();
+    return hydrated.restored;
+  } catch {
+    return false;
+  }
+}
+
+export async function apiFetch<T = any>(url: string, options: RequestInit = {}, _isRetry = false): Promise<T> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'GSTComplianceApp');
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
@@ -18,26 +68,83 @@ export async function apiFetch<T = any>(url: string, options: RequestInit = {}):
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { credentials: 'same-origin', ...options, headers });
-  if (!res.ok) {
-    let msg = `Request failed (${res.status})`;
-    try {
-      const errData = await res.json();
-      if (errData?.error) msg = errData.error;
-    } catch {
-      // ignore non-json error body
+  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', ...options, headers });
+
+  if (
+    res.status === 401 &&
+    !_isRetry &&
+    !url.startsWith('/api/auth/') &&
+    !url.startsWith('/api/system/')
+  ) {
+    const recovered = await attemptColdStartVaultRecovery();
+    if (recovered) {
+      return apiFetch<T>(url, options, true);
     }
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text();
+  const trimmed = rawText.trim();
+  const looksLikeHtml = contentType.includes('text/html') || trimmed.startsWith('<');
+
+  if (looksLikeHtml) {
+    if (!_isRetry) {
+      await new Promise((r) => setTimeout(r, 350));
+      const probe = await probeApiGateway();
+      if (probe === 'ok') {
+        return apiFetch<T>(url, options, true);
+      }
+      if (probe === 'html') {
+        notifyGatewayAuthRequired();
+      }
+    } else {
+      notifyGatewayAuthRequired();
+    }
+    throw new Error(
+      'Your browser session with the web host expired (the proxy returned a webpage instead of data). Click "Refresh & Reconnect" at the top of the page to resume — your saved data is safe.'
+    );
+  }
+
+  let parsed: any = null;
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!res.ok) {
+    const msg = parsed?.error || `Request failed (${res.status})`;
     throw new Error(msg);
   }
-  return res.json();
+
+  if (trimmed && parsed === null) {
+    throw new Error(
+      'Received an unexpected non-JSON response from the server. Please refresh the page and try again.'
+    );
+  }
+
+  const method = (options.method || 'GET').toUpperCase();
+  if (
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) &&
+    !url.startsWith('/api/auth/logout') &&
+    !url.startsWith('/api/system/hydrate')
+  ) {
+    scheduleVaultSync(getAuthToken, 350);
+  }
+
+  return parsed as T;
 }
 
 export async function apiDownload(
   url: string,
   options: RequestInit = {},
-  fallbackFilename = 'download'
+  fallbackFilename = 'download',
+  _isRetry = false
 ): Promise<{ blob: Blob; filename: string }> {
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'GSTComplianceApp');
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
@@ -45,12 +152,44 @@ export async function apiDownload(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { credentials: 'same-origin', ...options, headers });
+  const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', ...options, headers });
+  if (res.status === 401 && !_isRetry && !url.startsWith('/api/auth/') && !url.startsWith('/api/system/')) {
+    const recovered = await attemptColdStartVaultRecovery();
+    if (recovered) {
+      return apiDownload(url, options, fallbackFilename, true);
+    }
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    if (!_isRetry) {
+      await new Promise((r) => setTimeout(r, 350));
+      const probe = await probeApiGateway();
+      if (probe === 'ok') {
+        return apiDownload(url, options, fallbackFilename, true);
+      }
+      if (probe === 'html') {
+        notifyGatewayAuthRequired();
+      }
+    } else {
+      notifyGatewayAuthRequired();
+    }
+    throw new Error(
+      'Your browser session with the web host expired (the proxy returned a webpage instead of the file). Click "Refresh & Reconnect" at the top of the page to resume.'
+    );
+  }
+
   if (!res.ok) {
     let msg = `Download failed (${res.status})`;
     try {
-      const errData = await res.json();
-      if (errData?.error) msg = errData.error;
+      const txt = await res.text();
+      if (txt.trim().startsWith('<')) {
+        notifyGatewayAuthRequired();
+        msg = `Your browser session with the web host expired (HTTP ${res.status}). Click "Refresh & Reconnect" to resume.`;
+      } else {
+        const errData = JSON.parse(txt);
+        if (errData?.error) msg = errData.error;
+      }
     } catch {
       // ignore
     }

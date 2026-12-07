@@ -120,12 +120,12 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
       db
         .prepare(
           `INSERT INTO import_batches (batch_code, gst_registration_id, return_period, register_type, original_filename, worksheet_name, file_checksum, total_rows, imported_rows, rejected_rows, control_taxable_paise, control_tax_paise, imported_by)
-           VALUES ('PILOT-SLS-102026', ?, '102026', 'sales_register', 'SYNTHETIC_PCIL_Sales_Oct2026.xlsx', 'Sales_Register', 'pilot-sha256-sales-102026', 6, 6, 0, 5000000000, 1400000000, ?)`
+           VALUES ('PILOT-SLS-102026', ?, '102026', 'sales_register', 'SYNTHETIC_PCIL_Sales_Oct2026.xlsx', 'Sales_Register', 'pilot-sha256-sales-102026', 6, 6, 0, 5000000000, 899800000, ?)`
         )
         .run(regTs, actorUserId).lastInsertRowid
     );
 
-    // 6 Synthetic Sales Invoices for Telangana GSTIN (Oct 2026) totaling ~5.00 Cr taxable for clear testing
+    // 6 Synthetic Sales Invoices for Telangana GSTIN (Oct 2026) totaling ~5.00 Cr taxable @ GST 2.0 (18% Cement)
     const salesData = [
       {
         inv: 'PCIL/TS/26-27/1001',
@@ -141,10 +141,10 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
         basic: 1550000000,
         disc: 50000000,
         taxable: 1500000000, // 1.50 Cr
-        rateBps: 2800,
+        rateBps: 1800,
         srcIgst: 0,
-        srcCgst: 210000000,
-        srcSgst: 210000000,
+        srcCgst: 135000000,
+        srcSgst: 135000000,
         irn: 'a1b2c3d4e5f60001000200030004000500060007000800090010001100120001',
         irnStatus: 'Active',
         row: 2,
@@ -163,8 +163,8 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
         basic: 1850000000,
         disc: 50000000,
         taxable: 1800000000, // 1.80 Cr
-        rateBps: 2800,
-        srcIgst: 504000000,
+        rateBps: 1800,
+        srcIgst: 324000000,
         srcCgst: 0,
         srcSgst: 0,
         irn: 'a1b2c3d4e5f60001000200030004000500060007000800090010001100120002',
@@ -172,7 +172,7 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
         row: 3,
       },
       {
-        // Intentional rate/tax difference test case: source CGST/SGST short by Rs 1,000 each vs 28% statutory rate
+        // Intentional rate/tax difference test case: source CGST/SGST short by Rs 1,000 each vs 18% statutory rate
         inv: 'PCIL/TS/26-27/1003',
         date: '2026-10-14',
         cName: 'Deccan Infra Buildcon Pvt Ltd',
@@ -186,10 +186,10 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
         basic: 900000000,
         disc: 0,
         taxable: 900000000, // 90 Lakh
-        rateBps: 2800,
+        rateBps: 1800,
         srcIgst: 0,
-        srcCgst: 125900000, // 12,59,000 instead of 12,60,000 (Rs 1,000 diff!)
-        srcSgst: 125900000,
+        srcCgst: 80900000, // 8,09,000 instead of 8,10,000 (Rs 1,000 diff!)
+        srcSgst: 80900000,
         irn: 'a1b2c3d4e5f60001000200030004000500060007000800090010001100120003',
         irnStatus: 'Active',
         row: 4,
@@ -208,8 +208,8 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
         basic: 500000000,
         disc: 0,
         taxable: 500000000, // 50 Lakh
-        rateBps: 2800,
-        srcIgst: 140000000,
+        rateBps: 1800,
+        srcIgst: 90000000,
         srcCgst: 0,
         srcSgst: 0,
         irn: null, // Missing IRN test case!
@@ -230,10 +230,10 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
         basic: 250000000,
         disc: 0,
         taxable: 250000000, // 25 Lakh
-        rateBps: 2800,
+        rateBps: 1800,
         srcIgst: 0,
-        srcCgst: 35000000,
-        srcSgst: 35000000,
+        srcCgst: 22500000,
+        srcSgst: 22500000,
         irn: null,
         irnStatus: 'Not Applicable',
         row: 6,
@@ -348,33 +348,47 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
       }
     }
 
-    // Discounts & Credit Notes (including 1 Commercial Credit Note & 1 PPC Special Discount)
+    // Discounts & Credit Notes (including 1 Commercial Credit Note & 1 PPC Special Discount @ 18% GST 2.0)
     db.prepare(
       `INSERT INTO discounts (gst_registration_id, return_period, discount_category, note_number, note_date, original_invoice_number, original_invoice_id, customer_gstin, customer_name, accounting_value_paise, gst_adjustable_value_paise, igst_paise, cgst_paise, sgst_paise, double_deduction_flag, statutory_status, agreement_ref, reason, source_filename, source_row_number)
        VALUES
        (?, '102026', 'Commercial Credit Note', 'CCN/TS/26-27/041', '2026-10-25', 'PCIL/TS/26-27/1001', ?, ?, 'Deccan Infra Buildcon Pvt Ltd', 12000000, 0, 0, 0, 0, 0, 'Verified Commercial Only', 'YEAR-END-TARGET-2026', 'Post-sale turnover incentive without Sec 15(3) ITC reversal undertaking', 'SYNTHETIC_Discounts_Oct2026.xlsx', 2),
-       (?, '102026', 'PPC Special Discount', 'GCN/TS/26-27/012', '2026-10-26', 'PCIL/TS/26-27/1002', ?, ?, 'Karnataka Highway Projects Ltd', 25000000, 25000000, 7000000, 0, 0, 0, 'Approved GST Credit Note', 'AGMT-KHP-PPC-09', 'Pre-agreed PPC bulk rate difference per contract clause 4.2', 'SYNTHETIC_Discounts_Oct2026.xlsx', 3)`
+       (?, '102026', 'PPC Special Discount', 'GCN/TS/26-27/012', '2026-10-26', 'PCIL/TS/26-27/1002', ?, ?, 'Karnataka Highway Projects Ltd', 25000000, 25000000, 4500000, 0, 0, 0, 'Approved GST Credit Note', 'AGMT-KHP-PPC-09', 'Pre-agreed PPC bulk rate difference per contract clause 4.2', 'SYNTHETIC_Discounts_Oct2026.xlsx', 3)`
     ).run(regTs, insertedSalesIds[0], custGstin1, regTs, insertedSalesIds[1], custGstin2);
 
     db.prepare(
       `INSERT INTO credit_debit_notes (gst_registration_id, return_period, note_type, note_number, note_date, original_invoice_number, original_invoice_date, counterparty_gstin, counterparty_name, taxable_paise, gst_rate_bps, igst_paise, cgst_paise, sgst_paise, reduces_gst_liability, verification_status, source_filename, source_row_number)
        VALUES
        (?, '102026', 'Commercial Credit Note', 'CCN/TS/26-27/041', '2026-10-25', 'PCIL/TS/26-27/1001', '2026-10-05', ?, 'Deccan Infra Buildcon Pvt Ltd', 12000000, 0, 0, 0, 0, 0, 'Verified', 'SYNTHETIC_Discounts_Oct2026.xlsx', 2),
-       (?, '102026', 'GST Credit Note', 'GCN/TS/26-27/012', '2026-10-26', 'PCIL/TS/26-27/1002', '2026-10-09', ?, 'Karnataka Highway Projects Ltd', 25000000, 2800, 7000000, 0, 0, 1, 'Verified', 'SYNTHETIC_Discounts_Oct2026.xlsx', 3)`
+       (?, '102026', 'GST Credit Note', 'GCN/TS/26-27/012', '2026-10-26', 'PCIL/TS/26-27/1002', '2026-10-09', ?, 'Karnataka Highway Projects Ltd', 25000000, 1800, 4500000, 0, 0, 1, 'Verified', 'SYNTHETIC_Discounts_Oct2026.xlsx', 3)`
     ).run(regTs, custGstin1, regTs, custGstin2);
 
-    // Stock Transfer (Factory in Telangana -> Depot in Andhra Pradesh)
+    // Sample IRN for GST Credit Note + Sample E-Way Bills (Sales, Stock Transfer & Unmatched Test Case)
+    db.prepare(
+      `INSERT INTO einvoice_records (gst_registration_id, return_period, irn, ack_no, ack_date, document_number, normalized_document_number, document_date, document_type, supplier_gstin, buyer_gstin, buyer_name, taxable_paise, tax_paise, igst_paise, total_value_paise, irn_status, reconciliation_status)
+       VALUES (?, '102026', 'c9d8e7f6a5b40001000200030004000500060007000800090010001100120099', '1126998811', '2026-10-26', 'GCN/TS/26-27/012', 'GCNTS2627012', '2026-10-26', 'CRN', ?, ?, 'Karnataka Highway Projects Ltd', 25000000, 4500000, 4500000, 29500000, 'Active', 'Pending Verification')`
+    ).run(regTs, tsGstin, custGstin2);
+
+    db.prepare(
+      `INSERT INTO eway_bills (gst_registration_id, return_period, ewb_no, ewb_date, valid_upto, document_number, normalized_document_number, document_date, document_type, supply_type, from_gstin, to_gstin, to_party_name, hsn_code, taxable_paise, igst_paise, cgst_paise, sgst_paise, total_value_paise, vehicle_no, transporter_name, distance_km, ewb_status, reconciliation_status)
+       VALUES
+       (?, '102026', '341009887711', '2026-10-05', '2026-10-06', 'PCIL/TS/26-27/1001', 'PCILTS26271001', '2026-10-05', 'INV', 'Outward - Supply', ?, ?, 'Deccan Infra Buildcon Pvt Ltd', '25232910', 1500000000, 0, 135000000, 135000000, 1770000000, 'TS08UA4412', 'Surya Bulk Cement Carriers', 65, 'Active', 'Pending Verification'),
+       (?, '102026', '341009887712', '2026-10-09', '2026-10-12', 'PCIL/TS/26-27/1002', 'PCILTS26271002', '2026-10-09', 'INV', 'Outward - Supply', ?, ?, 'Karnataka Highway Projects Ltd', '25232930', 1800000000, 324000000, 0, 0, 2124000000, 'KA01HT9021', 'Surya Bulk Cement Carriers', 480, 'Active', 'Pending Verification'),
+       (?, '102026', '341009887715', '2026-10-15', '2026-10-17', 'PCIL/STF/26-27/088', 'PCILSTF2627088', '2026-10-15', 'CHL', 'Outward - Stock Transfer', ?, ?, 'Vijayawada Regional Depot', '25232930', 320000000, 57600000, 0, 0, 377600000, 'AP16TR2209', 'Own Fleet Carrier', 275, 'Active', 'Pending Verification')`
+    ).run(regTs, tsGstin, custGstin1, regTs, tsGstin, custGstin2, regTs, tsGstin, apGstin);
+
+    // Stock Transfer (Factory in Telangana -> Depot in Andhra Pradesh @ 18% GST 2.0)
     db.prepare(
       `INSERT INTO stock_transfers (from_gst_registration_id, to_gst_registration_id, from_branch_name, to_branch_name, to_gstin, return_period, challan_or_invoice_no, transfer_date, hsn_code, product_description, quantity_milli, taxable_paise, igst_paise, receipt_confirmed, receipt_date, reconciliation_status)
-       VALUES (?, ?, 'Jettapalli Clinker & Grinding Works', 'Vijayawada Regional Depot', ?, '102026', 'PCIL/STF/26-27/088', '2026-10-15', '25232930', 'PPC Cement Interstate Stock Transfer', 800000, 320000000, 89600000, 1, '2026-10-17', 'Matched')`
+       VALUES (?, ?, 'Jettapalli Clinker & Grinding Works', 'Vijayawada Regional Depot', ?, '102026', 'PCIL/STF/26-27/088', '2026-10-15', '25232930', 'PPC Cement Interstate Stock Transfer', 800000, 320000000, 57600000, 1, '2026-10-17', 'Matched')`
     ).run(regTs, regAp, apGstin);
 
-    // Purchase Invoices + GSTR-2B Records
+    // Purchase Invoices + GSTR-2B Records (Coal @ 18% GST, Nil Cess under Notification 09/2025-CT(R))
     const purBatchId = Number(
       db
         .prepare(
           `INSERT INTO import_batches (batch_code, gst_registration_id, return_period, register_type, original_filename, worksheet_name, file_checksum, total_rows, imported_rows, rejected_rows, control_taxable_paise, control_tax_paise, imported_by)
-           VALUES ('PILOT-PUR-102026', ?, '102026', 'purchase_register', 'SYNTHETIC_PCIL_Purchase_Oct2026.xlsx', 'Purchase_Register', 'pilot-sha256-pur-102026', 4, 4, 0, 1650000000, 223000000, ?)`
+           VALUES ('PILOT-PUR-102026', ?, '102026', 'purchase_register', 'SYNTHETIC_PCIL_Purchase_Oct2026.xlsx', 'Purchase_Register', 'pilot-sha256-pur-102026', 4, 4, 0, 1650000000, 279000000, ?)`
         )
         .run(regTs, actorUserId).lastInsertRowid
     );
@@ -383,7 +397,7 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
       db
         .prepare(
           `INSERT INTO purchase_invoices (gst_registration_id, import_batch_id, financial_year, return_period, recipient_gstin, supplier_gstin, supplier_name, invoice_number, normalized_invoice_number, invoice_date, expense_category, is_capital_goods, is_rcm_applicable, source_taxable_paise, source_igst_paise, source_cgst_paise, source_sgst_paise, source_cess_paise, source_total_paise, calc_taxable_paise, calc_igst_paise, itc_eligibility_status, source_filename, source_row_number)
-           VALUES (?, ?, '2026-27', '102026', ?, ?, 'Mahanadi Coal & Fuels Corporation', 'MCF/26-27/4410', 'MCF26274410', '2026-10-04', 'Coal & Fuel', 0, 0, 800000000, 40000000, 0, 0, 80000000, 920000000, 800000000, 40000000, 'Eligible', 'SYNTHETIC_PCIL_Purchase_Oct2026.xlsx', 2)`
+           VALUES (?, ?, '2026-27', '102026', ?, ?, 'Mahanadi Coal & Fuels Corporation', 'MCF/26-27/4410', 'MCF26274410', '2026-10-04', 'Coal & Fuel', 0, 0, 800000000, 144000000, 0, 0, 0, 944000000, 800000000, 144000000, 'Eligible', 'SYNTHETIC_PCIL_Purchase_Oct2026.xlsx', 2)`
         )
         .run(regTs, purBatchId, tsGstin, suppCoal).lastInsertRowid
     );
@@ -420,7 +434,7 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
       db
         .prepare(
           `INSERT INTO gstr2b_records (gst_registration_id, return_period, recipient_gstin, supplier_gstin, supplier_name, invoice_number, normalized_invoice_number, invoice_date, taxable_paise, igst_paise, cgst_paise, sgst_paise, cess_paise, itc_availability_portal, source_filename, source_row_number)
-           VALUES (?, '102026', ?, ?, 'Mahanadi Coal & Fuels Corporation', 'MCF/26-27/4410', 'MCF26274410', '2026-10-04', 800000000, 40000000, 0, 0, 80000000, 'Yes', 'SYNTHETIC_GSTR2B_102026.json', 1)`
+           VALUES (?, '102026', ?, ?, 'Mahanadi Coal & Fuels Corporation', 'MCF/26-27/4410', 'MCF26274410', '2026-10-04', 800000000, 144000000, 0, 0, 0, 'Yes', 'SYNTHETIC_GSTR2B_102026.json', 1)`
         )
         .run(regTs, tsGstin, suppCoal).lastInsertRowid
     );
@@ -453,7 +467,7 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
     db.prepare(
       `INSERT INTO itc_register (gst_registration_id, purchase_invoice_id, gstr2b_record_id, return_period, itc_category, eligibility_status, igst_paise, cgst_paise, sgst_paise, cess_paise, claim_period, legal_basis, supporting_evidence)
        VALUES
-       (?, ?, ?, '102026', 'Inputs', 'Eligible', 40000000, 0, 0, 80000000, '102026', 'Sec 16(1) & 16(2)(aa) Coal for Clinker Kiln', 'Weighbridge Slip #WB-4410'),
+       (?, ?, ?, '102026', 'Inputs', 'Eligible', 144000000, 0, 0, 0, '102026', 'Sec 16(1) & 16(2)(aa) Coal for Clinker Kiln (18% GST)', 'Weighbridge Slip #WB-4410'),
        (?, ?, ?, '102026', 'Inputs', 'Eligible', 0, 31500000, 31500000, 0, '102026', 'Sec 16(1) Packing Bags', 'GRN #GRN-918'),
        (?, ?, ?, '102026', 'Capital Goods', 'Pending Verification', 72000000, 0, 0, 0, NULL, 'Sec 16(2)(aa) Taxable diff vs GSTR-2B', 'Awaiting supplier debit/credit clarification'),
        (?, ?, NULL, '102026', 'RCM ITC', 'Eligible', 0, 2500000, 2500000, 0, '102026', 'Sec 16(2) RCM Freight after Cash Payment', 'LR & Cash Challan')`
@@ -467,7 +481,7 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
        (?, '102026', 'Electronic Cash Ledger', 5000000, 15000000, 15000000, 0, '2026-10-31', 'SYNTHETIC_Cash_Ledger.json')`
     ).run(regTs, regTs);
 
-    // AP Registration sample record so multi-GSTIN isolation is immediately verifiable
+    // AP Registration sample record so multi-GSTIN isolation is immediately verifiable (@ 18% GST 2.0)
     db.prepare(
       `INSERT INTO sales_invoices (
         gst_registration_id, import_batch_id, financial_year, return_period,
@@ -476,7 +490,7 @@ export function loadSyntheticPilotData(actorUserId: number, actorUsername: strin
         is_interstate, source_basic_paise, source_taxable_paise, source_cgst_paise, source_sgst_paise,
         source_total_paise, calc_taxable_paise, calc_cgst_paise, calc_sgst_paise, calc_total_paise,
         verification_status, source_filename, source_row_number
-      ) VALUES (?, NULL, '2026-27', '102026', ?, ?, 'Coastal Amaravati Developers LLP', 'B2B', 'PCIL/AP/26-27/0201', 'PCILAP26270201', '2026-10-12', 'INV', 'B2B', '37', 0, 850000000, 850000000, 119000000, 119000000, 1088000000, 850000000, 119000000, 119000000, 1088000000, 'Verified', 'SYNTHETIC_AP_Sales_Oct2026.xlsx', 2)`
+      ) VALUES (?, NULL, '2026-27', '102026', ?, ?, 'Coastal Amaravati Developers LLP', 'B2B', 'PCIL/AP/26-27/0201', 'PCILAP26270201', '2026-10-12', 'INV', 'B2B', '37', 0, 850000000, 850000000, 76500000, 76500000, 1003000000, 850000000, 76500000, 76500000, 1003000000, 'Verified', 'SYNTHETIC_AP_Sales_Oct2026.xlsx', 2)`
     ).run(regAp, apGstin, custGstin3);
 
     logAuditEvent(actorUserId, actorUsername, 'LOAD_SYNTHETIC_PILOT_DATA', 'companies', companyId, null, {
@@ -546,6 +560,7 @@ export function removeSyntheticPilotData(actorUserId: number, actorUsername: str
       db.prepare(`DELETE FROM ims_actions WHERE gst_registration_id IN (${ph})`).run(...regIds);
       db.prepare(`DELETE FROM gstr2b_records WHERE gst_registration_id IN (${ph})`).run(...regIds);
 
+      db.prepare(`DELETE FROM eway_bills WHERE gst_registration_id IN (${ph})`).run(...regIds);
       db.prepare(`DELETE FROM einvoice_records WHERE gst_registration_id IN (${ph})`).run(...regIds);
       db.prepare(
         `DELETE FROM stock_transfers WHERE from_gst_registration_id IN (${ph}) OR to_gst_registration_id IN (${ph})`

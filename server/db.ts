@@ -76,6 +76,70 @@ export function reopenDb(): Database.Database {
   return getDb();
 }
 
+export function exportDatabaseSnapshot(): Buffer {
+  const db = getDb();
+  try {
+    db.pragma('wal_checkpoint(PASSIVE)');
+  } catch {
+    // ignore checkpoint hint
+  }
+  return db.serialize();
+}
+
+export function hydrateDatabaseFromBuffer(buf: Buffer): { userCount: number; companyCount: number } {
+  if (!Buffer.isBuffer(buf) || buf.length < 4096) {
+    throw new Error('Invalid SQLite snapshot payload.');
+  }
+  if (buf.subarray(0, 15).toString('utf8') !== 'SQLite format 3') {
+    throw new Error('Uploaded snapshot is not a valid SQLite 3 database.');
+  }
+
+  const tmpPath = `${DB_PATH}.hydrate.tmp`;
+  fs.writeFileSync(tmpPath, buf);
+
+  let userCount = 0;
+  let companyCount = 0;
+  let probe: Database.Database | null = null;
+  try {
+    probe = new Database(tmpPath);
+    const usersTable = probe.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").get();
+    const companiesTable = probe.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='companies'").get();
+    if (!usersTable || !companiesTable) {
+      throw new Error('Snapshot is missing required GST application tables.');
+    }
+    userCount = (probe.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
+    companyCount = (probe.prepare('SELECT COUNT(*) as c FROM companies').get() as { c: number }).c;
+    if (userCount <= 0) {
+      throw new Error('Snapshot does not contain any initialized user accounts.');
+    }
+  } catch (err) {
+    if (probe) {
+      try { probe.close(); } catch { /* ignore */ }
+      probe = null;
+    }
+    for (const p of [tmpPath, `${tmpPath}-wal`, `${tmpPath}-shm`]) {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
+    throw err;
+  }
+
+  probe.close();
+  for (const suffix of ['-wal', '-shm']) {
+    if (fs.existsSync(tmpPath + suffix)) fs.unlinkSync(tmpPath + suffix);
+  }
+
+  closeDb();
+  for (const suffix of ['-wal', '-shm']) {
+    if (fs.existsSync(DB_PATH + suffix)) {
+      fs.unlinkSync(DB_PATH + suffix);
+    }
+  }
+  fs.renameSync(tmpPath, DB_PATH);
+  getDb(); // Re-open and apply any newer SQL migrations cleanly
+
+  return { userCount, companyCount };
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
