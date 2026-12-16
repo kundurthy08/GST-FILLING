@@ -79,7 +79,7 @@ export function reopenDb(): Database.Database {
 export function exportDatabaseSnapshot(): Buffer {
   const db = getDb();
   try {
-    db.pragma('wal_checkpoint(PASSIVE)');
+    db.pragma('wal_checkpoint(TRUNCATE)');
   } catch {
     // ignore checkpoint hint
   }

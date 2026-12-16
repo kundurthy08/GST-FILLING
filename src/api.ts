@@ -1,13 +1,40 @@
-import { scheduleVaultSync, tryHydrateServerFromVault } from './utils/systemVault';
+import { scheduleVaultSync, syncVaultFromServer, tryHydrateServerFromVault } from './utils/systemVault';
 
-// In-memory session token management (never persisted to localStorage)
-let authToken: string | null = null;
+const SESSION_TOKEN_KEY = 'gst_compliance_session_token';
 
-export function setAuthToken(token: string | null) {
+function readStoredToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(SESSION_TOKEN_KEY) || window.sessionStorage.getItem(SESSION_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+let authToken: string | null = readStoredToken();
+
+export function setAuthToken(token: string | null, rememberMe = true) {
   authToken = token;
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(SESSION_TOKEN_KEY);
+    window.sessionStorage.removeItem(SESSION_TOKEN_KEY);
+    if (token) {
+      if (rememberMe) {
+        window.localStorage.setItem(SESSION_TOKEN_KEY, token);
+      } else {
+        window.sessionStorage.setItem(SESSION_TOKEN_KEY, token);
+      }
+    }
+  } catch {
+    // ignore storage restrictions
+  }
 }
 
 export function getAuthToken(): string | null {
+  if (!authToken) {
+    authToken = readStoredToken();
+  }
   return authToken;
 }
 
@@ -61,8 +88,9 @@ async function attemptColdStartVaultRecovery(): Promise<boolean> {
 export async function apiFetch<T = any>(url: string, options: RequestInit = {}, _isRetry = false): Promise<T> {
   const headers = new Headers(options.headers || {});
   headers.set('X-Requested-With', 'GSTComplianceApp');
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  const activeToken = getAuthToken();
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (!(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -73,7 +101,9 @@ export async function apiFetch<T = any>(url: string, options: RequestInit = {}, 
   if (
     res.status === 401 &&
     !_isRetry &&
-    !url.startsWith('/api/auth/') &&
+    !url.startsWith('/api/auth/login') &&
+    !url.startsWith('/api/auth/bootstrap') &&
+    !url.startsWith('/api/auth/status') &&
     !url.startsWith('/api/system/')
   ) {
     const recovered = await attemptColdStartVaultRecovery();
@@ -131,7 +161,18 @@ export async function apiFetch<T = any>(url: string, options: RequestInit = {}, 
     !url.startsWith('/api/auth/logout') &&
     !url.startsWith('/api/system/hydrate')
   ) {
-    scheduleVaultSync(getAuthToken, 350);
+    if (
+      url.startsWith('/api/import/commit') ||
+      url.startsWith('/api/import/register') ||
+      url.startsWith('/api/import/batches') ||
+      url.startsWith('/api/sales/verify') ||
+      url.startsWith('/api/purchases/verify') ||
+      url.startsWith('/api/gstr2b/reconcile')
+    ) {
+      void syncVaultFromServer(getAuthToken());
+    } else {
+      scheduleVaultSync(getAuthToken, 200);
+    }
   }
 
   return parsed as T;
@@ -145,8 +186,9 @@ export async function apiDownload(
 ): Promise<{ blob: Blob; filename: string }> {
   const headers = new Headers(options.headers || {});
   headers.set('X-Requested-With', 'GSTComplianceApp');
-  if (authToken) {
-    headers.set('Authorization', `Bearer ${authToken}`);
+  const activeToken = getAuthToken();
+  if (activeToken) {
+    headers.set('Authorization', `Bearer ${activeToken}`);
   }
   if (!(options.body instanceof FormData) && options.method === 'POST' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');

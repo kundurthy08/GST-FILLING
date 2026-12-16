@@ -1,0 +1,170 @@
+{
+  "entities": {
+    "UserWorkspace": {
+      "title": "UserWorkspace",
+      "description": "Metadata and integrity checksums for a user's persistent GST compliance database vault.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase UID of the workspace owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "organizationName": {
+          "type": "string",
+          "description": "Legal name of the organization.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "pan": {
+          "type": "string",
+          "description": "10-character organization PAN.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[A-Z0-9]{10}$"
+        },
+        "snapshotVersion": {
+          "type": "integer",
+          "description": "Monotonically increasing snapshot version counter."
+        },
+        "totalChunks": {
+          "type": "integer",
+          "description": "Number of compressed binary chunks stored under vaultChunks."
+        },
+        "totalBytes": {
+          "type": "integer",
+          "description": "Uncompressed SQLite snapshot size in bytes."
+        },
+        "dbSha256": {
+          "type": "string",
+          "description": "SHA-256 hex digest of the uncompressed SQLite snapshot.",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "compression": {
+          "type": "string",
+          "description": "Payload compression codec.",
+          "enum": ["gzip", "none"]
+        },
+        "status": {
+          "type": "string",
+          "description": "Workspace lifecycle state.",
+          "enum": ["active", "archived"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "organizationName",
+        "pan",
+        "snapshotVersion",
+        "totalChunks",
+        "totalBytes",
+        "dbSha256",
+        "compression",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VaultChunk": {
+      "title": "VaultChunk",
+      "description": "Single bounded base64 chunk of the persisted GST compliance workspace snapshot.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase UID of the chunk owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent userWorkspaces document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "snapshotVersion": {
+          "type": "integer",
+          "description": "Snapshot version number matching the parent workspace."
+        },
+        "chunkIndex": {
+          "type": "integer",
+          "description": "Zero-based chunk index."
+        },
+        "totalChunks": {
+          "type": "integer",
+          "description": "Total chunk count for this snapshot."
+        },
+        "data": {
+          "type": "string",
+          "description": "Base64-encoded chunk data (strictly bounded under 700KB).",
+          "minLength": 1,
+          "maxLength": 700000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "ownerId",
+        "workspaceId",
+        "snapshotVersion",
+        "chunkIndex",
+        "totalChunks",
+        "data",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Read-only verified administrator marker document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        }
+      },
+      "required": ["uid"]
+    }
+  },
+  "firestore": {
+    "/userWorkspaces/{userId}": {
+      "schema": { "$ref": "#/entities/UserWorkspace" },
+      "description": "Per-user persistent GST workspace vault header document."
+    },
+    "/userWorkspaces/{userId}/vaultChunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/VaultChunk" },
+      "description": "Bounded compressed binary chunks of the user's SQLite compliance database."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Server-provisioned administrator marker collection."
+    }
+  }
+}

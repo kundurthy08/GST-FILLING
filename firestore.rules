@@ -1,0 +1,192 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'kundurthy08@gmail.com'
+      );
+    }
+
+    function isValidWorkspace(data) {
+      return data.keys().hasAll([
+          'ownerId',
+          'organizationName',
+          'pan',
+          'snapshotVersion',
+          'totalChunks',
+          'totalBytes',
+          'dbSha256',
+          'compression',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'organizationName',
+          'pan',
+          'snapshotVersion',
+          'totalChunks',
+          'totalBytes',
+          'dbSha256',
+          'compression',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+        data.organizationName is string && data.organizationName.size() >= 1 && data.organizationName.size() <= 200 &&
+        data.pan is string && data.pan.size() == 10 && data.pan.matches('^[A-Z0-9]{10}$') &&
+        data.snapshotVersion is int && data.snapshotVersion >= 1 && data.snapshotVersion <= 10000000 &&
+        data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 50 &&
+        data.totalBytes is int && data.totalBytes >= 4096 && data.totalBytes <= 52428800 &&
+        data.dbSha256 is string && data.dbSha256.size() == 64 && data.dbSha256.matches('^[a-f0-9]{64}$') &&
+        data.compression is string && data.compression in ['gzip', 'none'] &&
+        data.status is string && data.status in ['active', 'archived'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVaultChunk(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'workspaceId',
+          'snapshotVersion',
+          'chunkIndex',
+          'totalChunks',
+          'data',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId',
+          'workspaceId',
+          'snapshotVersion',
+          'chunkIndex',
+          'totalChunks',
+          'data',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerId is string && isValidId(data.ownerId) && data.ownerId == request.auth.uid &&
+        data.workspaceId is string && isValidId(data.workspaceId) && data.workspaceId == userId &&
+        data.snapshotVersion is int && data.snapshotVersion >= 1 && data.snapshotVersion <= 10000000 &&
+        data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 50 &&
+        data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 50 &&
+        data.data is string && data.data.size() >= 1 && data.data.size() <= 700000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isVerifiedUser() && (request.auth.uid == adminId || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    match /userWorkspaces/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(userId) &&
+        isOwner(userId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isValidWorkspace(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(userId) &&
+            existing().status != 'archived' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'organizationName',
+              'pan',
+              'snapshotVersion',
+              'totalChunks',
+              'totalBytes',
+              'dbSha256',
+              'compression',
+              'status',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      match /vaultChunks/{chunkId} {
+        allow get: if isValidId(userId) && isValidId(chunkId) &&
+          (isOwner(userId) || isAdmin()) &&
+          exists(/databases/$(database)/documents/userWorkspaces/$(userId)) &&
+          get(/databases/$(database)/documents/userWorkspaces/$(userId)).data.ownerId == userId;
+        allow list: if isValidId(userId) && isVerifiedUser() &&
+          (resource.data.ownerId == request.auth.uid || isAdmin()) &&
+          resource.data.workspaceId == userId;
+        allow create: if isValidId(userId) && isValidId(chunkId) &&
+          isOwner(userId) &&
+          isValidVaultChunk(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          existsAfter(/databases/$(database)/documents/userWorkspaces/$(userId)) &&
+          getAfter(/databases/$(database)/documents/userWorkspaces/$(userId)).data.ownerId == request.auth.uid;
+        allow update: if isValidId(userId) && isValidId(chunkId) &&
+          isValidVaultChunk(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().workspaceId == existing().workspaceId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/userWorkspaces/$(userId)) &&
+          get(/databases/$(database)/documents/userWorkspaces/$(userId)).data.ownerId == existing().ownerId &&
+          (
+            isAdmin() ||
+            (
+              isOwner(userId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'snapshotVersion',
+                'chunkIndex',
+                'totalChunks',
+                'data',
+                'updatedAt'
+              ])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(chunkId) &&
+          (isOwner(userId) || isAdmin()) &&
+          exists(/databases/$(database)/documents/userWorkspaces/$(userId)) &&
+          get(/databases/$(database)/documents/userWorkspaces/$(userId)).data.ownerId == existing().ownerId;
+      }
+    }
+  }
+}

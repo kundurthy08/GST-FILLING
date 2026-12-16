@@ -4,7 +4,8 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import { PanelLeftClose, PanelLeftOpen, Sun, Moon, LogOut, Menu, X, RefreshCw } from 'lucide-react';
+import { PanelLeftClose, PanelLeftOpen, Sun, Moon, LogOut, Menu, X, RefreshCw, Cloud, Check } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import { apiFetch, getAuthToken, setAuthToken } from './api';
 import { NAV_ITEMS, NavKey, UserSession, GstRegistration } from './types';
 import { AuthGate } from './components/AuthGate';
@@ -17,9 +18,12 @@ import { IsdManagementView } from './components/IsdManagementView';
 import { PWAInstallButton, OfflineIndicator } from './components/PWAInstallButton';
 import {
   requestPersistentStorage,
+  restoreWorkspaceFromCloudNow,
+  setVaultOrgMeta,
   syncVaultFromServer,
   tryHydrateServerFromVault,
 } from './utils/systemVault';
+import { signInWithGoogleCloud, subscribeFirebaseAuth } from './firebase';
 
 const PERIOD_OPTIONS = [
   { value: '122026', label: 'Dec 2026 (122026)' },
@@ -52,6 +56,9 @@ export default function App() {
 
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [gatewayAuthRequired, setGatewayAuthRequired] = useState(false);
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<string | null>(null);
 
   const fetchAuthStatus = async (attemptVaultRestore = false) => {
     setConnectionError(null);
@@ -74,7 +81,11 @@ export default function App() {
   const fetchContext = async () => {
     try {
       const ctx = await apiFetch('/api/context');
-      setCompanies(ctx.companies || []);
+      const compList = ctx.companies || [];
+      setCompanies(compList);
+      if (compList[0]) {
+        setVaultOrgMeta({ organizationName: compList[0].legal_name, pan: compList[0].pan });
+      }
       const list: GstRegistration[] = ctx.gstins || [];
       setGstins(list);
       if (list.length > 0 && (selectedGstinId === null || !list.some((g) => g.id === selectedGstinId))) {
@@ -90,6 +101,22 @@ export default function App() {
   useEffect(() => {
     const onGatewayAuth = () => setGatewayAuthRequired(true);
     window.addEventListener('gst:gateway-auth-required', onGatewayAuth);
+    const unsubCloud = subscribeFirebaseAuth(async (fbUser) => {
+      setCloudUser(fbUser);
+      if (fbUser?.emailVerified) {
+        if (getAuthToken()) {
+          void syncVaultFromServer(getAuthToken());
+        } else {
+          const st = await apiFetch('/api/auth/status').catch(() => null);
+          if (st?.needsBootstrap) {
+            const restored = await restoreWorkspaceFromCloudNow().catch(() => ({ restored: false }));
+            if (restored.restored) {
+              await fetchAuthStatus(false);
+            }
+          }
+        }
+      }
+    });
 
     (async () => {
       void requestPersistentStorage();
@@ -109,6 +136,7 @@ export default function App() {
 
     return () => {
       window.removeEventListener('gst:gateway-auth-required', onGatewayAuth);
+      unsubCloud();
     };
   }, []);
 
@@ -201,6 +229,9 @@ export default function App() {
             setUser(u);
             void fetchAuthStatus(false);
           }}
+          onWorkspaceRestored={async () => {
+            await fetchAuthStatus(false);
+          }}
         />
         <OfflineIndicator />
       </>
@@ -217,6 +248,7 @@ export default function App() {
           selectedPeriod={selectedPeriod}
           onNavigate={setActiveNav}
           onRefreshContext={fetchContext}
+          onSelectPeriod={setSelectedPeriod}
         />
       );
     }
@@ -446,6 +478,50 @@ export default function App() {
             <span className="hidden md:inline text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
               {user.full_name} · {user.role_name}
             </span>
+            <button
+              type="button"
+              disabled={cloudSyncing}
+              onClick={async () => {
+                setCloudSyncing(true);
+                setCloudSyncStatus(null);
+                try {
+                  if (!cloudUser) {
+                    const signed = await signInWithGoogleCloud();
+                    setCloudUser(signed);
+                  }
+                  const meta = await syncVaultFromServer(getAuthToken(), {
+                    organizationName: companies[0]?.legal_name,
+                    pan: companies[0]?.pan,
+                  });
+                  setCloudSyncStatus(meta?.cloudSyncedAt ? 'Cloud Synced' : 'Saved Locally');
+                  setTimeout(() => setCloudSyncStatus(null), 3000);
+                } catch {
+                  setCloudSyncStatus('Sync skipped');
+                  setTimeout(() => setCloudSyncStatus(null), 3000);
+                } finally {
+                  setCloudSyncing(false);
+                }
+              }}
+              title={
+                cloudUser?.email
+                  ? `Cloud Vault connected (${cloudUser.email}) — click to sync now`
+                  : 'Connect Google Cloud Vault so your workspace never resets'
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap ${
+                cloudUser?.email
+                  ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/60'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {cloudSyncStatus === 'Cloud Synced' ? (
+                <Check className="w-3.5 h-3.5" />
+              ) : (
+                <Cloud className={`w-3.5 h-3.5 ${cloudSyncing ? 'animate-pulse' : ''}`} />
+              )}
+              <span className="hidden sm:inline">
+                {cloudSyncStatus || (cloudUser?.email ? 'Cloud Sync' : 'Connect Cloud Backup')}
+              </span>
+            </button>
             <PWAInstallButton />
             <button
               onClick={() => setDarkMode(!darkMode)}

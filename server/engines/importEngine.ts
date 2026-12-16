@@ -90,7 +90,7 @@ const CANONICAL_HINTS: Record<string, string[]> = {
     'company gstin',
     'from gstin',
   ],
-  party_name: ['customer name', 'supplier name', 'party name', 'buyer name', 'to party', 'recipient name', 'legal name', 'vendor name', 'trade name'],
+  party_name: ['customer name', 'supplier name', 'party name', 'buyer name', 'to party', 'recipient name', 'trade/legal name', 'legal name', 'vendor name', 'trade name'],
   place_of_supply: ['place of supply', 'place of supply decode', 'pos', 'bill to state code', 'ship to state name', 'state code', 'destination state'],
   supply_type: ['supply type', 'supply nature', 'transaction type', 'movement type', 'sale type', 'party category'],
   original_invoice_number: ['original invoice', 'orig invoice', 'original inv', 'ref invoice'],
@@ -104,7 +104,7 @@ const CANONICAL_HINTS: Record<string, string[]> = {
   gst_rate: ['gst per', 'gst percentage', 'gst rate', 'tax rate', 'rate %'],
   igst: ['igst amount', 'igst', 'integrated tax'],
   cgst: ['cgst amount', 'cgst', 'central tax'],
-  sgst: ['sgst amount', 'sgst', 'utgst', 'state tax'],
+  sgst: ['sgst amount', 'sgst', 'utgst', 'state/ut tax', 'state tax'],
   cess: ['cess amount', 'cess', 'comp cess'],
   tax_amount: ['total tax', 'tax amount', 'gst total', 'tax value'],
   total_value: ['total invoice value', 'total inv val', 'total invoice val', 'total value', 'invoice value', 'inv val', 'gross total', 'totinvval', 'tot inv val', 'total doc value', 'total amount', 'bill amount'],
@@ -119,8 +119,10 @@ const CANONICAL_HINTS: Record<string, string[]> = {
   transporter_name: ['transporter name', 'transporter', 'transporter id', 'carrier'],
   distance_km: ['distance km', 'approx distance', 'distance'],
   expense_category: ['expense category', 'discount category', 'gl head', 'category'],
-  rcm_flag: ['reverse charge', 'is rcm', 'rcm'],
+  rcm_flag: ['reverse charge', 'is rcm', 'rcm', 'supply attract reverse charge'],
   capital_goods_flag: ['capital goods', 'is capital', 'capex'],
+  itc_availability: ['itc availability', 'itc available', 'eligibility', 'itcavl'],
+  portal_reason: ['portal reason', 'reason', 'rsn'],
 };
 
 function normalizeDateStr(raw: unknown): string {
@@ -204,23 +206,41 @@ function parseJsonRecords(buffer: Buffer): Record<string, unknown>[] {
   let records: Record<string, unknown>[] = [];
   if (Array.isArray(parsed)) {
     records = parsed.map(flattenPortalJsonItem);
-  } else if (parsed?.data?.docdata?.b2b) {
-    // Official GSTR-2B style nested JSON extraction
-    for (const supp of parsed.data.docdata.b2b) {
-      for (const inv of supp.inv || []) {
-        const itemSum = (inv.items || []).reduce(
+  } else if (parsed?.data?.docdata && (parsed.data.docdata.b2b || parsed.data.docdata.b2ba || parsed.data.docdata.cdnr)) {
+    // Official GSTR-2B style nested JSON extraction (B2B, B2BA, CDNR) — supports items[], itms[].itm_det, and flat doc-level txval/igst/cgst/sgst
+    const extractDocItems = (doc: any) => {
+      const itemsArr = Array.isArray(doc?.items) && doc.items.length > 0
+        ? doc.items
+        : Array.isArray(doc?.itms) && doc.itms.length > 0
+          ? doc.itms.map((x: any) => x.itm_det || x)
+          : null;
+      if (itemsArr) {
+        return itemsArr.reduce(
           (acc: { txval: number; igst: number; cgst: number; sgst: number; cess: number }, it: any) => ({
-            txval: acc.txval + Number(it.txval || 0),
-            igst: acc.igst + Number(it.igst || 0),
-            cgst: acc.cgst + Number(it.cgst || 0),
-            sgst: acc.sgst + Number(it.sgst || 0),
-            cess: acc.cess + Number(it.cess || 0),
+            txval: acc.txval + Number(it.txval ?? 0),
+            igst: acc.igst + Number(it.igst ?? it.iamt ?? 0),
+            cgst: acc.cgst + Number(it.cgst ?? it.camt ?? 0),
+            sgst: acc.sgst + Number(it.sgst ?? it.samt ?? 0),
+            cess: acc.cess + Number(it.cess ?? it.csamt ?? 0),
           }),
           { txval: 0, igst: 0, cgst: 0, sgst: 0, cess: 0 }
         );
+      }
+      return {
+        txval: Number(doc?.txval ?? 0),
+        igst: Number(doc?.igst ?? doc?.iamt ?? 0),
+        cgst: Number(doc?.cgst ?? doc?.camt ?? 0),
+        sgst: Number(doc?.sgst ?? doc?.samt ?? 0),
+        cess: Number(doc?.cess ?? doc?.csamt ?? 0),
+      };
+    };
+    for (const supp of [...(parsed.data.docdata.b2b || []), ...(parsed.data.docdata.b2ba || [])]) {
+      for (const inv of supp.inv || []) {
+        const itemSum = extractDocItems(inv);
         records.push({
           supplier_gstin: supp.ctin,
           supplier_name: supp.trdnm || supp.ctin,
+          document_type: inv.typ === 'DBN' ? 'DBN' : inv.typ === 'CRN' ? 'CRN' : 'INV',
           invoice_number: inv.inum,
           invoice_date: inv.dt,
           taxable_value: itemSum.txval || inv.val,
@@ -229,6 +249,26 @@ function parseJsonRecords(buffer: Buffer): Record<string, unknown>[] {
           sgst: itemSum.sgst,
           cess: itemSum.cess,
           itc_availability: inv.itcavl || 'Y',
+          portal_reason: inv.rsn || '',
+        });
+      }
+    }
+    for (const supp of parsed.data.docdata.cdnr || []) {
+      for (const nt of supp.nt || []) {
+        const itemSum = extractDocItems(nt);
+        records.push({
+          supplier_gstin: supp.ctin,
+          supplier_name: supp.trdnm || supp.ctin,
+          document_type: String(nt.typ || '').toUpperCase().startsWith('D') ? 'DBN' : 'CRN',
+          invoice_number: nt.ntnum,
+          invoice_date: nt.dt,
+          taxable_value: itemSum.txval || nt.val,
+          igst: itemSum.igst,
+          cgst: itemSum.cgst,
+          sgst: itemSum.sgst,
+          cess: itemSum.cess,
+          itc_availability: nt.itcavl || 'Y',
+          portal_reason: nt.rsn || '',
         });
       }
     }
@@ -930,8 +970,17 @@ export function commitRegisterImport(params: {
           const suppGstin = sanitizeSpreadsheetText(getVal(row, 'supplier_gstin')).toUpperCase() || null;
           const suppName = sanitizeSpreadsheetText(getVal(row, 'party_name')) || suppGstin || 'Supplier';
           const expCat = sanitizeSpreadsheetText(getVal(row, 'expense_category')) || 'Raw Material';
-          const isCap = String(getVal(row, 'capital_goods_flag') || '').toLowerCase() === 'yes' ? 1 : 0;
-          const isRcm = String(getVal(row, 'rcm_flag') || '').toLowerCase() === 'yes' ? 1 : 0;
+          const rawDocType = sanitizeSpreadsheetText(getVal(row, 'document_type')).toUpperCase();
+          const docType =
+            rawDocType.includes('CR') || rawDocType === 'C' || rawDocType === 'CN'
+              ? 'CRN'
+              : rawDocType.includes('DB') || rawDocType === 'D' || rawDocType === 'DN'
+                ? 'DBN'
+                : 'INV';
+          const rawPos = sanitizeSpreadsheetText(getVal(row, 'place_of_supply'));
+          const posDigits = rawPos.match(/^\d{2}/)?.[0] || (suppGstin && /^\d{2}/.test(suppGstin) ? suppGstin.slice(0, 2) : reg.state_code);
+          const isCap = ['yes', 'y', 'true', '1'].includes(String(getVal(row, 'capital_goods_flag') || '').trim().toLowerCase()) ? 1 : 0;
+          const isRcm = ['yes', 'y', 'true', '1'].includes(String(getVal(row, 'rcm_flag') || '').trim().toLowerCase()) ? 1 : 0;
           const invFy = getFinancialYearFromDate(invDate);
 
           const pId = Number(
@@ -940,10 +989,10 @@ export function commitRegisterImport(params: {
                 `INSERT INTO purchase_invoices (
                   gst_registration_id, import_batch_id, source_record_id, financial_year, return_period,
                   recipient_gstin, supplier_gstin, supplier_name, invoice_number, normalized_invoice_number,
-                  invoice_date, expense_category, is_capital_goods, is_rcm_applicable,
+                  invoice_date, document_type, place_of_supply, expense_category, is_capital_goods, is_rcm_applicable,
                   source_taxable_paise, source_igst_paise, source_cgst_paise, source_sgst_paise, source_cess_paise,
                   source_total_paise, source_filename, worksheet_name, source_row_number
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
               )
               .run(
                 params.gstRegistrationId,
@@ -957,6 +1006,8 @@ export function commitRegisterImport(params: {
                 invNo,
                 normInv,
                 invDate,
+                docType,
+                posDigits,
                 expCat,
                 isCap,
                 isRcm,
@@ -982,12 +1033,25 @@ export function commitRegisterImport(params: {
           const suppGstin = sanitizeSpreadsheetText(getVal(row, 'supplier_gstin')).toUpperCase();
           const suppName = sanitizeSpreadsheetText(getVal(row, 'party_name')) || suppGstin;
           if (!suppGstin) throw new Error('Supplier GSTIN missing in GSTR-2B row.');
+          const rawDocType = sanitizeSpreadsheetText(getVal(row, 'document_type')).toUpperCase();
+          const docType =
+            rawDocType.includes('CR') || rawDocType === 'C' || rawDocType === 'CN'
+              ? 'CRN'
+              : rawDocType.includes('DB') || rawDocType === 'D' || rawDocType === 'DN'
+                ? 'DBN'
+                : 'INV';
+          const rawItcAvl = sanitizeSpreadsheetText(getVal(row, 'itc_availability')).toLowerCase();
+          const itcAvailabilityPortal =
+            rawItcAvl === 'n' || rawItcAvl === 'no' || rawItcAvl.includes('inelig') ? 'No' : 'Yes';
+          const portalReason = sanitizeSpreadsheetText(getVal(row, 'portal_reason')) || null;
+
           db.prepare(
             `INSERT INTO gstr2b_records (
               gst_registration_id, import_batch_id, return_period, recipient_gstin, supplier_gstin,
-              supplier_name, invoice_number, normalized_invoice_number, invoice_date,
-              taxable_paise, igst_paise, cgst_paise, sgst_paise, cess_paise, source_filename, source_row_number
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              supplier_name, document_type, invoice_number, normalized_invoice_number, invoice_date,
+              taxable_paise, igst_paise, cgst_paise, sgst_paise, cess_paise,
+              itc_availability_portal, portal_reason, source_filename, source_row_number
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           ).run(
             params.gstRegistrationId,
             batchId,
@@ -995,6 +1059,7 @@ export function commitRegisterImport(params: {
             reg.gstin,
             suppGstin,
             suppName,
+            docType,
             invNo,
             normInv,
             invDate,
@@ -1003,6 +1068,8 @@ export function commitRegisterImport(params: {
             cgstPaise,
             sgstPaise,
             cessPaise,
+            itcAvailabilityPortal,
+            portalReason,
             params.originalFilename,
             sourceRowNum
           );
@@ -1580,12 +1647,17 @@ export function clearRegisterForPeriod(
       ).run(gstRegistrationId, returnPeriod);
     } else if (registerType === 'purchase_register') {
       const purchIdsSql = 'SELECT id FROM purchase_invoices WHERE gst_registration_id = ? AND return_period = ?';
-      db.prepare(`UPDATE gstr2b_records SET matched_purchase_id = NULL, match_status = 'Pending' WHERE matched_purchase_id IN (${purchIdsSql})`).run(gstRegistrationId, returnPeriod);
+      db.prepare(`UPDATE gstr2b_records SET matched_purchase_id = NULL, match_status = 'Pending', match_stage = NULL, taxable_diff_paise = 0, tax_diff_paise = 0, igst_diff_paise = 0, cgst_diff_paise = 0, sgst_diff_paise = 0, problem_category = NULL, problem_summary = NULL WHERE matched_purchase_id IN (${purchIdsSql})`).run(gstRegistrationId, returnPeriod);
       db.prepare(`UPDATE itc_register SET purchase_invoice_id = NULL WHERE purchase_invoice_id IN (${purchIdsSql})`).run(gstRegistrationId, returnPeriod);
       db.prepare(`DELETE FROM rcm_register WHERE purchase_invoice_id IN (${purchIdsSql})`).run(gstRegistrationId, returnPeriod);
       deletedRows = db
         .prepare('DELETE FROM purchase_invoices WHERE gst_registration_id = ? AND return_period = ?')
         .run(gstRegistrationId, returnPeriod).changes;
+      db.prepare(
+        `DELETE FROM audit_exceptions
+         WHERE gst_registration_id = ? AND return_period = ?
+           AND audit_category IN ('Purchase Register Verification', 'Purchase GSTIN Check', 'Sec 17(5) Blocked ITC', 'Duplicate Purchase Claim', 'Purchase Tax Head / POS', 'GSTR-2B Reconciliation')`
+      ).run(gstRegistrationId, returnPeriod);
     } else if (registerType === 'gstr2b') {
       const g2bIdsSql = 'SELECT id FROM gstr2b_records WHERE gst_registration_id = ? AND return_period = ?';
       db.prepare(`DELETE FROM ims_actions WHERE gstr2b_record_id IN (${g2bIdsSql})`).run(gstRegistrationId, returnPeriod);
@@ -1593,9 +1665,13 @@ export function clearRegisterForPeriod(
       db.prepare(`DELETE FROM itc_reclaims WHERE reversal_id IN (SELECT id FROM itc_reversals WHERE itc_register_id IN (${itcIdsSql}))`).run(gstRegistrationId, returnPeriod);
       db.prepare(`DELETE FROM itc_reversals WHERE itc_register_id IN (${itcIdsSql})`).run(gstRegistrationId, returnPeriod);
       db.prepare(`DELETE FROM itc_register WHERE gstr2b_record_id IN (${g2bIdsSql})`).run(gstRegistrationId, returnPeriod);
+      db.prepare(`UPDATE purchase_invoices SET matched_gstr2b_id = NULL, gstr2b_match_status = 'Pending 2B Check', gstr2b_diff_reason = NULL WHERE gst_registration_id = ? AND return_period = ?`).run(gstRegistrationId, returnPeriod);
       deletedRows = db
         .prepare('DELETE FROM gstr2b_records WHERE gst_registration_id = ? AND return_period = ?')
         .run(gstRegistrationId, returnPeriod).changes;
+      db.prepare(
+        `DELETE FROM audit_exceptions WHERE gst_registration_id = ? AND return_period = ? AND audit_category = 'GSTR-2B Reconciliation'`
+      ).run(gstRegistrationId, returnPeriod);
     } else if (registerType === 'isd_services') {
       const isdSvcIdsSql = 'SELECT id FROM isd_inward_services WHERE isd_gst_registration_id = ? AND return_period = ?';
       const isdItcIdsSql = `SELECT recipient_itc_register_id FROM isd_distributions WHERE isd_inward_service_id IN (${isdSvcIdsSql}) AND recipient_itc_register_id IS NOT NULL`;
@@ -1793,7 +1869,11 @@ export function moveRegisterPeriod(
     db.prepare(
       `UPDATE audit_exceptions SET return_period = ?
        WHERE gst_registration_id = ? AND return_period = ?
-         AND audit_category IN ('GSTIN Validation', 'AUD-001 Sales Tax', 'AUD-001 Sales Verification', 'Sales Register Verification')`
+         AND audit_category IN (
+           'GSTIN Validation', 'AUD-001 Sales Tax', 'AUD-001 Sales Verification', 'Sales Register Verification',
+           'Purchase Register Verification', 'Purchase GSTIN Check', 'Sec 17(5) Blocked ITC', 'Duplicate Purchase Claim', 'Purchase Tax Head / POS',
+           'GSTR-2B Reconciliation'
+         )`
     ).run(toPeriod, gstRegistrationId, fromPeriod);
 
     logAuditEvent(actorUserId, actorUsername, 'MOVE_REGISTER_PERIOD', registerType, `${gstRegistrationId}:${fromPeriod}->${toPeriod}`, {

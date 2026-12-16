@@ -1,17 +1,30 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, Lock, Globe } from 'lucide-react';
+import { ShieldCheck, Lock, Globe, Cloud, RefreshCw } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import { apiFetch, setAuthToken } from '../api';
 import { UserSession } from '../types';
 import { PWAInstallButton } from './PWAInstallButton';
-import { getVaultMetadata, syncVaultFromServer, VaultMetadata } from '../utils/systemVault';
+import {
+  getVaultMetadata,
+  restoreWorkspaceFromCloudNow,
+  syncVaultFromServer,
+  VaultMetadata,
+} from '../utils/systemVault';
+import { signInWithGoogleCloud, subscribeFirebaseAuth } from '../firebase';
 
 interface AuthGateProps {
   needsBootstrap: boolean;
   dataRoot: string;
   onAuthenticated: (user: UserSession) => void;
+  onWorkspaceRestored?: () => Promise<void> | void;
 }
 
-export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, dataRoot, onAuthenticated }) => {
+export const AuthGate: React.FC<AuthGateProps> = ({
+  needsBootstrap,
+  dataRoot,
+  onAuthenticated,
+  onWorkspaceRestored,
+}) => {
   const [organizationName, setOrganizationName] = useState('');
   const [pan, setPan] = useState('');
   const [industry, setIndustry] = useState('Manufacturing');
@@ -22,18 +35,58 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, dataRoot, on
   const [loadPilot, setLoadPilot] = useState(false);
   const [rememberMe, setRememberMe] = useState(true);
   const [vaultMeta, setVaultMeta] = useState<VaultMetadata | null>(null);
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [cloudBusy, setCloudBusy] = useState(false);
+  const [cloudMessage, setCloudMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     void getVaultMetadata().then(setVaultMeta);
+    const unsub = subscribeFirebaseAuth((u) => {
+      setCloudUser(u);
+      void getVaultMetadata().then(setVaultMeta);
+    });
     if (needsBootstrap) {
       setUsername((prev) => prev || 'admin');
       setFullName((prev) => prev || 'GST Compliance Administrator');
     } else {
       setPassword('');
     }
+    return unsub;
   }, [needsBootstrap]);
+
+  const handleCloudConnectOrRestore = async () => {
+    setError(null);
+    setCloudMessage(null);
+    setCloudBusy(true);
+    try {
+      const signedInUser = cloudUser || (await signInWithGoogleCloud());
+      setCloudUser(signedInUser);
+      if (needsBootstrap) {
+        const result = await restoreWorkspaceFromCloudNow();
+        if (result.restored) {
+          setCloudMessage(
+            `Restored ${result.summary?.organizationName || 'your organization'} workspace from Cloud Backup. Sign in below with your officer credentials.`
+          );
+          await getVaultMetadata().then(setVaultMeta);
+          if (onWorkspaceRestored) {
+            await onWorkspaceRestored();
+          }
+        } else {
+          setCloudMessage(
+            `Google Cloud Backup linked (${signedInUser.email}). No previous backup exists yet for this account — complete setup below to start auto-saving.`
+          );
+        }
+      } else {
+        setCloudMessage(`Google Cloud Backup linked (${signedInUser.email}). Your workspace syncs automatically after sign-in.`);
+      }
+    } catch (err: any) {
+      setError(err?.message || 'Google Cloud sign-in was cancelled or blocked.');
+    } finally {
+      setCloudBusy(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -48,8 +101,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, dataRoot, on
         method: 'POST',
         body: JSON.stringify(body),
       });
-      setAuthToken(res.token);
-      await syncVaultFromServer(res.token);
+      setAuthToken(res.token, rememberMe);
+      await syncVaultFromServer(
+        res.token,
+        needsBootstrap ? { organizationName, pan } : undefined
+      );
       onAuthenticated(res.user);
     } catch (err: any) {
       setError(err.message || 'Authentication failed');
@@ -78,20 +134,52 @@ export const AuthGate: React.FC<AuthGateProps> = ({ needsBootstrap, dataRoot, on
           <PWAInstallButton />
         </div>
 
-        <div className="mb-6 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 text-xs text-slate-600 dark:text-slate-300">
-          <div className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200 mb-0.5">
-            <Globe className="w-3.5 h-3.5 text-[#0F2942] dark:text-sky-400" />
-            <span>Protected Persistent System Workspace</span>
+        <div className="mb-5 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 text-xs text-slate-600 dark:text-slate-300 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-medium text-slate-800 dark:text-slate-200">
+              <Globe className="w-3.5 h-3.5 text-[#0F2942] dark:text-sky-400" />
+              <span>Protected Persistent System Workspace</span>
+            </div>
+            {cloudUser?.email && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                <Cloud className="w-3 h-3" />
+                <span>{cloudUser.email}</span>
+              </span>
+            )}
           </div>
           <div className="text-[11px] text-slate-500 dark:text-slate-400">
-            Your login credentials, companies, and GST records stay saved on this system across sign-outs until you uninstall the app
+            Your login credentials, companies, and GST records stay saved on this system across sign-outs until you remove the app
             {vaultMeta
-              ? ` · Last synced ${(vaultMeta.sizeBytes / 1024).toFixed(0)} KB (${new Date(vaultMeta.savedAt).toLocaleString()})`
+              ? ` · Saved ${(vaultMeta.sizeBytes / 1024).toFixed(0)} KB (${new Date(vaultMeta.savedAt).toLocaleString()})`
               : dataRoot
                 ? ' · Vault ready'
                 : ''}
             .
           </div>
+          <div className="pt-1 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={cloudBusy}
+              onClick={handleCloudConnectOrRestore}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+            >
+              {cloudBusy ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Cloud className="w-3 h-3" />}
+              <span>
+                {needsBootstrap
+                  ? cloudUser
+                    ? 'Restore Previous Backup from Cloud'
+                    : 'Restore Existing Workspace (Google Sign-In)'
+                  : cloudUser
+                    ? 'Cloud Vault Linked'
+                    : 'Link Google Cloud Backup'}
+              </span>
+            </button>
+          </div>
+          {cloudMessage && (
+            <div className="text-[11px] text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded px-2.5 py-1.5">
+              {cloudMessage}
+            </div>
+          )}
         </div>
 
         <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 mb-1">

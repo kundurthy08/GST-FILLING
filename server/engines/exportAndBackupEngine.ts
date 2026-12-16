@@ -1256,42 +1256,377 @@ async function buildExcelReport(reportKey: string, reg: any, returnPeriod: strin
     styleHeaderRow(sheet, 13);
     addMoneyCols(sheet, [7, 8, 9, 10]);
   } else if (reportKey === 'GSTR2B_Reconciliation' || reportKey === 'Missing_Invoices') {
-    const sheet = wb.addWorksheet('GSTR2B_Reconciliation');
-    sheet.columns = [
-      { header: 'Supplier GSTIN', key: 'supplier_gstin', width: 18 },
-      { header: 'Supplier Name', key: 'supplier_name', width: 28 },
-      { header: 'Invoice No', key: 'invoice_number', width: 20 },
-      { header: 'Date', key: 'invoice_date', width: 13 },
-      { header: 'Portal Taxable (INR)', key: 'taxable', width: 20 },
-      { header: 'Portal Tax (INR)', key: 'tax', width: 18 },
-      { header: 'Taxable Diff (INR)', key: 'taxable_diff', width: 18 },
-      { header: 'Tax Diff (INR)', key: 'tax_diff', width: 18 },
-      { header: 'Matching Stage', key: 'match_stage', width: 20 },
-      { header: 'Reconciliation Status', key: 'match_status', width: 28 },
-    ];
-    const rows = db
-      .prepare('SELECT * FROM gstr2b_records WHERE gst_registration_id = ? AND return_period = ? ORDER BY supplier_gstin, invoice_date')
+    const portalRows = db
+      .prepare(
+        `SELECT g.*, p.invoice_number as book_inv_no, p.invoice_date as book_inv_dt,
+                p.source_taxable_paise as book_taxable_paise, p.source_igst_paise as book_igst_paise,
+                p.source_cgst_paise as book_cgst_paise, p.source_sgst_paise as book_sgst_paise,
+                p.source_cess_paise as book_cess_paise, p.expense_category as book_expense_cat
+         FROM gstr2b_records g
+         LEFT JOIN purchase_invoices p ON p.id = g.matched_purchase_id
+         WHERE g.gst_registration_id = ? AND g.return_period = ?
+         ORDER BY g.supplier_gstin, g.invoice_date, g.invoice_number`
+      )
       .all(reg.id, returnPeriod) as any[];
-    for (const r of rows) {
-      if (reportKey === 'Missing_Invoices' && r.match_status === 'Fully Matched') continue;
-      const row = sheet.addRow({
+    const bookRows = db
+      .prepare(
+        `SELECT p.*, g.invoice_number as portal_inv_no, g.invoice_date as portal_inv_dt,
+                g.taxable_paise as portal_taxable_paise,
+                (COALESCE(g.igst_paise,0)+COALESCE(g.cgst_paise,0)+COALESCE(g.sgst_paise,0)+COALESCE(g.cess_paise,0)) as portal_tax_paise
+         FROM purchase_invoices p
+         LEFT JOIN gstr2b_records g ON g.id = p.matched_gstr2b_id
+         WHERE p.gst_registration_id = ? AND p.return_period = ?
+         ORDER BY p.supplier_gstin, p.invoice_date, p.invoice_number`
+      )
+      .all(reg.id, returnPeriod) as any[];
+
+    const matchedSet = new Set([
+      'Fully Matched',
+      'Matched (Within Tolerance)',
+      'Partially Matched (Normalized Inv)',
+      'Matched via Value & Date (Verify Inv No)',
+      'Manually Approved Match',
+    ]);
+    const matchedPortal = portalRows.filter((r) => matchedSet.has(r.match_status || ''));
+    const discrepancyPortal = portalRows.filter(
+      (r) => !matchedSet.has(r.match_status || '') && !['Probable Match (Review Required)', 'Missing in Purchase Register', 'Pending'].includes(r.match_status || '')
+    );
+    const probablePortal = portalRows.filter((r) => r.match_status === 'Probable Match (Review Required)');
+    const missingInBooks = portalRows.filter((r) => r.match_status === 'Missing in Purchase Register');
+    const missingIn2B = bookRows.filter((p) => !p.is_rcm_applicable && !p.matched_gstr2b_id);
+
+    const sumField = (arr: any[], fn: (x: any) => number) => paiseToRupees(arr.reduce((a, x) => a + fn(x), 0));
+    const pTax = (r: any) => Number(r.igst_paise || 0) + Number(r.cgst_paise || 0) + Number(r.sgst_paise || 0) + Number(r.cess_paise || 0);
+    const bTax = (p: any) => Number(p.source_igst_paise || 0) + Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0) + Number(p.source_cess_paise || 0);
+
+    // Sheet 1: Summary
+    const sumSheet = wb.addWorksheet('Summary');
+    sumSheet.columns = [
+      { header: 'Verification Direction', key: 'dir', width: 26 },
+      { header: 'Category / Problem Bucket', key: 'cat', width: 44 },
+      { header: 'Invoice Count', key: 'cnt', width: 14 },
+      { header: 'Taxable Value (INR)', key: 'taxable', width: 22 },
+      { header: 'Total GST Tax (INR)', key: 'tax', width: 22 },
+    ];
+    sumSheet.addRow({ dir: 'Official Portal', cat: 'Total GSTR-2B Uploaded Records', cnt: portalRows.length, taxable: sumField(portalRows, (x) => Number(x.taxable_paise || 0)), tax: sumField(portalRows, pTax) });
+    sumSheet.addRow({ dir: 'Purchase Books', cat: 'Total Purchase Register Invoices', cnt: bookRows.length, taxable: sumField(bookRows, (x) => Number(x.source_taxable_paise || 0)), tax: sumField(bookRows, bTax) });
+    sumSheet.addRow({ dir: 'Bidirectional Match', cat: 'Matched (Exact / Tolerance / Normalized Inv)', cnt: matchedPortal.length, taxable: sumField(matchedPortal, (x) => Number(x.taxable_paise || 0)), tax: sumField(matchedPortal, pTax) });
+    sumSheet.addRow({ dir: 'Problem Bucket', cat: 'Value / GST Head / Date Discrepancies', cnt: discrepancyPortal.length, taxable: sumField(discrepancyPortal, (x) => Number(x.taxable_paise || 0)), tax: sumField(discrepancyPortal, pTax) });
+    sumSheet.addRow({ dir: 'Review Needed', cat: 'Probable Matches Requiring Manual Confirmation', cnt: probablePortal.length, taxable: sumField(probablePortal, (x) => Number(x.taxable_paise || 0)), tax: sumField(probablePortal, pTax) });
+    sumSheet.addRow({ dir: '2B -> Purchase Register', cat: 'Missing in Purchase Register (Unbooked 2B Invoices)', cnt: missingInBooks.length, taxable: sumField(missingInBooks, (x) => Number(x.taxable_paise || 0)), tax: sumField(missingInBooks, pTax) });
+    sumSheet.addRow({ dir: 'Purchase Register -> 2B', cat: 'Missing in GSTR-2B (ITC Held u/s 16(2)(aa))', cnt: missingIn2B.length, taxable: sumField(missingIn2B, (x) => Number(x.source_taxable_paise || 0)), tax: sumField(missingIn2B, bTax) });
+    styleHeaderRow(sumSheet, 5);
+    addMoneyCols(sumSheet, [4, 5]);
+
+    // Sheet 2: Problem_&_Discrepancy_Diagnosis
+    const probSheet = wb.addWorksheet('Problem_&_Discrepancy_Diagnosis');
+    probSheet.columns = [
+      { header: 'Direction / Source', key: 'dir', width: 24 },
+      { header: 'Supplier GSTIN', key: 'gstin', width: 18 },
+      { header: 'Supplier Name', key: 'name', width: 26 },
+      { header: '2B Invoice No / Date', key: 'inv2b', width: 24 },
+      { header: 'Book Invoice No / Date', key: 'invbk', width: 24 },
+      { header: 'Problem Category', key: 'pcat', width: 28 },
+      { header: 'Taxable Diff (Books - 2B)', key: 'tdiff', width: 22 },
+      { header: 'GST Tax Diff (Books - 2B)', key: 'xdiff', width: 22 },
+      { header: 'Where Problem Occurred & Recommended Action', key: 'summary', width: 64 },
+    ];
+    for (const r of portalRows.filter((x) => !matchedSet.has(x.match_status || ''))) {
+      const row = probSheet.addRow({
+        dir: r.match_status === 'Missing in Purchase Register' ? 'GSTR-2B -> Books' : '2B vs Books Mismatch',
+        gstin: r.supplier_gstin,
+        name: r.supplier_name,
+        inv2b: `${r.invoice_number} (${r.invoice_date})`,
+        invbk: r.book_inv_no ? `${r.book_inv_no} (${r.book_inv_dt})` : 'NOT IN BOOKS',
+        pcat: r.problem_category || r.match_status,
+        tdiff: paiseToRupees(r.taxable_diff_paise || -Number(r.taxable_paise || 0)),
+        xdiff: paiseToRupees(r.tax_diff_paise || -pTax(r)),
+        summary: r.problem_summary || r.match_status,
+      });
+      row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
+    }
+    for (const p of missingIn2B) {
+      const row = probSheet.addRow({
+        dir: 'Purchase Register -> 2B',
+        gstin: p.supplier_gstin || 'MISSING',
+        name: p.supplier_name,
+        inv2b: 'MISSING IN 2B',
+        invbk: `${p.invoice_number} (${p.invoice_date})`,
+        pcat: 'Missing in GSTR-2B',
+        tdiff: paiseToRupees(p.source_taxable_paise || 0),
+        xdiff: paiseToRupees(bTax(p)),
+        summary: p.gstr2b_diff_reason || 'Present in Purchase Register but not reported in Official GSTR-2B (hold ITC u/s 16(2)(aa))',
+      });
+      row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+    }
+    styleHeaderRow(probSheet, 9);
+    addMoneyCols(probSheet, [7, 8]);
+
+    // Sheet 3: GSTR2B_to_Books
+    const sheet2b = wb.addWorksheet('GSTR2B_to_Books');
+    sheet2b.columns = [
+      { header: 'Supplier GSTIN', key: 'supplier_gstin', width: 18 },
+      { header: 'Supplier Name', key: 'supplier_name', width: 26 },
+      { header: '2B Invoice No', key: 'invoice_number', width: 20 },
+      { header: '2B Date', key: 'invoice_date', width: 13 },
+      { header: 'Book Invoice No', key: 'book_inv', width: 20 },
+      { header: 'Book Date', key: 'book_dt', width: 13 },
+      { header: '2B Taxable (INR)', key: 'taxable', width: 18 },
+      { header: 'Book Taxable (INR)', key: 'btaxable', width: 18 },
+      { header: 'Taxable Diff (INR)', key: 'taxable_diff', width: 18 },
+      { header: '2B Tax (INR)', key: 'tax', width: 16 },
+      { header: 'Book Tax (INR)', key: 'btax', width: 16 },
+      { header: 'Tax Diff (INR)', key: 'tax_diff', width: 16 },
+      { header: 'Portal ITC', key: 'portal_itc', width: 12 },
+      { header: 'Stage', key: 'match_stage', width: 20 },
+      { header: 'Status', key: 'match_status', width: 28 },
+      { header: 'Problem Summary', key: 'problem_summary', width: 50 },
+    ];
+    for (const r of portalRows) {
+      if (reportKey === 'Missing_Invoices' && matchedSet.has(r.match_status || '')) continue;
+      const bT = Number(r.book_igst_paise || 0) + Number(r.book_cgst_paise || 0) + Number(r.book_sgst_paise || 0) + Number(r.book_cess_paise || 0);
+      const row = sheet2b.addRow({
         supplier_gstin: r.supplier_gstin,
         supplier_name: r.supplier_name,
         invoice_number: r.invoice_number,
         invoice_date: r.invoice_date,
+        book_inv: r.book_inv_no || '-',
+        book_dt: r.book_inv_dt || '-',
         taxable: paiseToRupees(r.taxable_paise),
-        tax: paiseToRupees(r.igst_paise + r.cgst_paise + r.sgst_paise + r.cess_paise),
+        btaxable: r.book_taxable_paise != null ? paiseToRupees(r.book_taxable_paise) : 0,
         taxable_diff: paiseToRupees(r.taxable_diff_paise),
+        tax: paiseToRupees(pTax(r)),
+        btax: paiseToRupees(bT),
         tax_diff: paiseToRupees(r.tax_diff_paise),
+        portal_itc: r.itc_availability_portal || 'Yes',
         match_stage: r.match_stage || '-',
         match_status: r.match_status,
+        problem_summary: r.problem_summary || '-',
       });
-      if (r.match_status !== 'Fully Matched') {
+      if (!matchedSet.has(r.match_status || '')) {
         row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEF3C7' } };
       }
     }
-    styleHeaderRow(sheet, 10);
-    addMoneyCols(sheet, [5, 6, 7, 8]);
+    styleHeaderRow(sheet2b, 16);
+    addMoneyCols(sheet2b, [7, 8, 9, 10, 11, 12]);
+
+    // Sheet 4: Books_to_GSTR2B_Status
+    const sheetBk = wb.addWorksheet('Books_to_GSTR2B_Status');
+    sheetBk.columns = [
+      { header: 'Supplier GSTIN', key: 'gstin', width: 18 },
+      { header: 'Supplier Name', key: 'name', width: 26 },
+      { header: 'Book Invoice No', key: 'inv', width: 20 },
+      { header: 'Book Date', key: 'dt', width: 13 },
+      { header: 'Expense Category', key: 'cat', width: 20 },
+      { header: 'Book Taxable (INR)', key: 'btaxable', width: 18 },
+      { header: 'Book Tax (INR)', key: 'btax', width: 16 },
+      { header: 'Portal 2B Invoice No', key: 'pinv', width: 20 },
+      { header: 'Portal 2B Taxable (INR)', key: 'ptaxable', width: 18 },
+      { header: 'Portal 2B Tax (INR)', key: 'ptax', width: 16 },
+      { header: '2B Match Status', key: 'mstatus', width: 28 },
+      { header: 'ITC Eligibility Status', key: 'itc', width: 24 },
+      { header: 'Diagnosis / Difference Reason', key: 'reason', width: 52 },
+    ];
+    for (const p of bookRows) {
+      if (reportKey === 'Missing_Invoices' && p.matched_gstr2b_id) continue;
+      const row = sheetBk.addRow({
+        gstin: p.supplier_gstin || 'MISSING',
+        name: p.supplier_name,
+        inv: p.invoice_number,
+        dt: p.invoice_date,
+        cat: p.expense_category,
+        btaxable: paiseToRupees(p.source_taxable_paise),
+        btax: paiseToRupees(bTax(p)),
+        pinv: p.portal_inv_no || '-',
+        ptaxable: p.portal_taxable_paise != null ? paiseToRupees(p.portal_taxable_paise) : 0,
+        ptax: paiseToRupees(p.portal_tax_paise || 0),
+        mstatus: p.gstr2b_match_status || 'Pending 2B Check',
+        itc: p.itc_eligibility_status || 'Pending Verification',
+        reason: p.gstr2b_diff_reason || p.verification_notes || '-',
+      });
+      if (!p.is_rcm_applicable && !p.matched_gstr2b_id) {
+        row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+      }
+    }
+    styleHeaderRow(sheetBk, 13);
+    addMoneyCols(sheetBk, [6, 7, 9, 10]);
+  } else if (reportKey === 'Purchase_Verification') {
+    const pRows = db
+      .prepare(
+        `SELECT p.*, g.invoice_number as g2b_inv, g.taxable_paise as g2b_taxable_paise
+         FROM purchase_invoices p
+         LEFT JOIN gstr2b_records g ON g.id = p.matched_gstr2b_id
+         WHERE p.gst_registration_id = ? AND p.return_period = ?
+         ORDER BY p.invoice_date, p.invoice_number`
+      )
+      .all(reg.id, returnPeriod) as any[];
+    const sumSheet = wb.addWorksheet('Summary');
+    sumSheet.columns = [
+      { header: 'Purchase Audit Metric', key: 'metric', width: 44 },
+      { header: 'Count', key: 'cnt', width: 14 },
+      { header: 'Value / Tax (INR)', key: 'val', width: 22 },
+    ];
+    sumSheet.addRow({
+      metric: 'Total Purchase Register Invoices',
+      cnt: pRows.length,
+      val: paiseToRupees(pRows.reduce((a, r) => a + Number(r.source_taxable_paise || 0), 0)),
+    });
+    sumSheet.addRow({
+      metric: 'Verified (Passed All Statutory Purchase Checks)',
+      cnt: pRows.filter((r) => r.verification_status === 'Verified').length,
+      val: paiseToRupees(
+        pRows.filter((r) => r.verification_status === 'Verified').reduce((a, r) => a + Number(r.source_taxable_paise || 0), 0)
+      ),
+    });
+    sumSheet.addRow({
+      metric: 'Purchase Exceptions Flagged',
+      cnt: pRows.filter((r) => r.verification_status === 'Exception').length,
+      val: paiseToRupees(
+        pRows.filter((r) => r.verification_status === 'Exception').reduce((a, r) => a + Number(r.source_taxable_paise || 0), 0)
+      ),
+    });
+    sumSheet.addRow({
+      metric: 'Missing in GSTR-2B (Non-RCM Held u/s 16(2)(aa))',
+      cnt: pRows.filter((r) => !r.is_rcm_applicable && r.gstr2b_match_status === 'Missing in GSTR-2B').length,
+      val: paiseToRupees(
+        pRows
+          .filter((r) => !r.is_rcm_applicable && r.gstr2b_match_status === 'Missing in GSTR-2B')
+          .reduce((a, r) => a + Number(r.source_igst_paise || 0) + Number(r.source_cgst_paise || 0) + Number(r.source_sgst_paise || 0), 0)
+      ),
+    });
+    sumSheet.addRow({
+      metric: 'Sec 17(5) Blocked Credit Invoices',
+      cnt: pRows.filter((r) => r.sec17_5_blocked_flag === 1).length,
+      val: paiseToRupees(
+        pRows
+          .filter((r) => r.sec17_5_blocked_flag === 1)
+          .reduce((a, r) => a + Number(r.source_igst_paise || 0) + Number(r.source_cgst_paise || 0) + Number(r.source_sgst_paise || 0), 0)
+      ),
+    });
+    sumSheet.addRow({
+      metric: 'Reverse Charge (RCM) Supplies u/s 9(3)/9(4)',
+      cnt: pRows.filter((r) => r.is_rcm_applicable === 1).length,
+      val: paiseToRupees(pRows.filter((r) => r.is_rcm_applicable === 1).reduce((a, r) => a + Number(r.source_taxable_paise || 0), 0)),
+    });
+    styleHeaderRow(sumSheet, 3);
+    addMoneyCols(sumSheet, [3]);
+
+    const pSheet = wb.addWorksheet('Purchase_Verification_Audit');
+    pSheet.columns = [
+      { header: 'Invoice No', key: 'inv', width: 20 },
+      { header: 'Date', key: 'dt', width: 13 },
+      { header: 'Supplier GSTIN', key: 'gstin', width: 18 },
+      { header: 'Supplier Name', key: 'name', width: 26 },
+      { header: 'Expense Category', key: 'cat', width: 20 },
+      { header: 'Taxable (INR)', key: 'taxable', width: 16 },
+      { header: 'IGST (INR)', key: 'igst', width: 14 },
+      { header: 'CGST (INR)', key: 'cgst', width: 14 },
+      { header: 'SGST (INR)', key: 'sgst', width: 14 },
+      { header: 'RCM', key: 'rcm', width: 8 },
+      { header: 'Sec 17(5)', key: 'blk', width: 11 },
+      { header: 'Purchase Audit Status', key: 'vstatus', width: 18 },
+      { header: 'GSTR-2B Status', key: 'g2bstatus', width: 26 },
+      { header: 'ITC Eligibility', key: 'itc', width: 22 },
+      { header: 'Where Problem Occurred / Audit Notes', key: 'notes', width: 62 },
+    ];
+    for (const p of pRows) {
+      const row = pSheet.addRow({
+        inv: p.invoice_number,
+        dt: p.invoice_date,
+        gstin: p.supplier_gstin || 'MISSING',
+        name: p.supplier_name,
+        cat: p.expense_category,
+        taxable: paiseToRupees(p.source_taxable_paise),
+        igst: paiseToRupees(p.source_igst_paise),
+        cgst: paiseToRupees(p.source_cgst_paise),
+        sgst: paiseToRupees(p.source_sgst_paise),
+        rcm: p.is_rcm_applicable ? 'Yes' : 'No',
+        blk: p.sec17_5_blocked_flag ? 'Blocked' : 'No',
+        vstatus: p.verification_status || 'Pending',
+        g2bstatus: p.gstr2b_match_status || 'Pending 2B Check',
+        itc: p.itc_eligibility_status || 'Pending Verification',
+        notes: [p.verification_notes, p.gstr2b_diff_reason].filter(Boolean).join(' || ') || '-',
+      });
+      if (p.verification_status === 'Exception' || p.gstr2b_match_status === 'Missing in GSTR-2B') {
+        row.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFEE2E2' } };
+      }
+    }
+    styleHeaderRow(pSheet, 15);
+    addMoneyCols(pSheet, [6, 7, 8, 9]);
+  } else if (reportKey === 'ITC_Eligibility') {
+    const itcRows = db
+      .prepare(
+        `SELECT i.*, p.invoice_number as p_inv, p.invoice_date as p_dt, p.supplier_gstin as p_gstin, p.supplier_name as p_name, p.gstr2b_match_status
+         FROM itc_register i
+         LEFT JOIN purchase_invoices p ON p.id = i.purchase_invoice_id
+         WHERE i.gst_registration_id = ? AND i.return_period = ?
+         ORDER BY i.id`
+      )
+      .all(reg.id, returnPeriod) as any[];
+    const iSheet = wb.addWorksheet('ITC_Eligibility');
+    iSheet.columns = [
+      { header: 'Invoice No', key: 'inv', width: 20 },
+      { header: 'Date', key: 'dt', width: 13 },
+      { header: 'Supplier GSTIN', key: 'gstin', width: 18 },
+      { header: 'Supplier Name', key: 'name', width: 26 },
+      { header: 'ITC Category', key: 'cat', width: 18 },
+      { header: 'Eligibility Status', key: 'status', width: 24 },
+      { header: 'GSTR-2B Match Status', key: 'mstatus', width: 26 },
+      { header: 'IGST (INR)', key: 'igst', width: 15 },
+      { header: 'CGST (INR)', key: 'cgst', width: 15 },
+      { header: 'SGST (INR)', key: 'sgst', width: 15 },
+      { header: 'Cess (INR)', key: 'cess', width: 13 },
+      { header: 'Legal Basis', key: 'basis', width: 32 },
+    ];
+    for (const r of itcRows) {
+      iSheet.addRow({
+        inv: r.p_inv || '-',
+        dt: r.p_dt || '-',
+        gstin: r.p_gstin || '-',
+        name: r.p_name || '-',
+        cat: r.itc_category,
+        status: r.eligibility_status,
+        mstatus: r.gstr2b_match_status || '-',
+        igst: paiseToRupees(r.igst_paise),
+        cgst: paiseToRupees(r.cgst_paise),
+        sgst: paiseToRupees(r.sgst_paise),
+        cess: paiseToRupees(r.cess_paise),
+        basis: r.legal_basis || '-',
+      });
+    }
+    styleHeaderRow(iSheet, 12);
+    addMoneyCols(iSheet, [8, 9, 10, 11]);
+  } else if (reportKey === 'RCM_Verification') {
+    const rcmRows = db
+      .prepare('SELECT * FROM rcm_register WHERE gst_registration_id = ? AND return_period = ? ORDER BY id')
+      .all(reg.id, returnPeriod) as any[];
+    const rSheet = wb.addWorksheet('RCM_Verification');
+    rSheet.columns = [
+      { header: 'Supplier Name', key: 'name', width: 28 },
+      { header: 'Supplier GSTIN', key: 'gstin', width: 18 },
+      { header: 'Supply Nature', key: 'nature', width: 24 },
+      { header: 'Legal Citation', key: 'cite', width: 28 },
+      { header: 'Taxable (INR)', key: 'taxable', width: 18 },
+      { header: 'IGST Liability (INR)', key: 'igst', width: 16 },
+      { header: 'CGST Liability (INR)', key: 'cgst', width: 16 },
+      { header: 'SGST Liability (INR)', key: 'sgst', width: 16 },
+      { header: 'Verification Status', key: 'status', width: 18 },
+    ];
+    for (const r of rcmRows) {
+      rSheet.addRow({
+        name: r.supplier_name,
+        gstin: r.supplier_gstin || 'Unregistered',
+        nature: r.supply_nature,
+        cite: r.rcm_rule_citation,
+        taxable: paiseToRupees(r.taxable_paise),
+        igst: paiseToRupees(r.igst_liability_paise),
+        cgst: paiseToRupees(r.cgst_liability_paise),
+        sgst: paiseToRupees(r.sgst_liability_paise),
+        status: r.verification_status,
+      });
+    }
+    styleHeaderRow(rSheet, 9);
+    addMoneyCols(rSheet, [5, 6, 7, 8]);
   } else if (reportKey === 'Audit_Exception_Register') {
     const sheet = wb.addWorksheet('Audit_Exceptions');
     sheet.columns = [

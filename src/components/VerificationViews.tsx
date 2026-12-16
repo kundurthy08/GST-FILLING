@@ -33,6 +33,9 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
   const [search, setSearch] = useState('');
   const [salesPage, setSalesPage] = useState(0);
   const [irnSubTab, setIrnSubTab] = useState<'irn' | 'ewb' | 'missing'>('irn');
+  const [purchFilter, setPurchFilter] = useState<'all' | 'issues' | 'missing2b' | 'matched' | 'rcm175'>('all');
+  const [g2bSubTab, setG2bSubTab] = useState<'problems' | '2b_to_books' | 'books_to_2b' | 'summary'>('problems');
+  const [linkSelection, setLinkSelection] = useState<Record<number, number>>({});
   const [classifyModal, setClassifyModal] = useState<{
     row: any;
     classification: string;
@@ -113,8 +116,24 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
             text: `Sales Tax Recalculation complete: ${res.total} invoice(s) checked · ${res.verifiedCount} Verified · ${res.discrepancyCount} Exception(s) flagged.`,
           });
         }
+      } else if (endpoint === '/api/purchases/verify') {
+        if ((res?.total || 0) === 0) {
+          setActionFeedback({
+            type: 'warning',
+            text: `No Purchase Register invoices exist in period ${selectedPeriod} under this GSTIN. Upload a Purchase Register or move one from another period.`,
+          });
+        } else {
+          const g = res.gstr2bReconciliation || {};
+          setActionFeedback({
+            type: 'success',
+            text: `Purchase & 2B Verification complete: ${res.total} purchase(s) audited (${res.verifiedCount} Verified, ${res.exceptionCount} Exception, ${res.blocked175Count} Sec 17(5) Blocked, ${res.rcmCount} RCM) · Bidirectional 2B: ${g.matched || 0} Matched, ${(g.valueMismatch || 0) + (g.probableMatch || 0)} Discrepancies/Probable, ${g.missingIn2B || 0} Missing in 2B, ${g.missingInBooks || 0} Missing in Books.`,
+          });
+        }
       } else if (endpoint === '/api/gstr2b/reconcile') {
-        setActionFeedback({ type: 'success', text: '6-Stage GSTR-2B reconciliation completed.' });
+        setActionFeedback({
+          type: 'success',
+          text: `Bidirectional GSTR-2B ↔ Purchase Check complete: ${res?.matched || 0} Matched · ${res?.valueMismatch || 0} Value/Head/Date Discrepancies · ${res?.probableMatch || 0} Probable · ${res?.missingInBooks || 0} Missing in Books · ${res?.missingIn2B || 0} Missing in 2B.`,
+        });
       } else if (endpoint === '/api/einvoices/reconcile') {
         setActionFeedback({ type: 'success', text: 'IRN & E-Way Bill cross-verification completed.' });
       } else if (endpoint.includes('/classify')) {
@@ -124,6 +143,8 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
         setActionFeedback({ type: 'success', text: msg });
       } else if (endpoint === '/api/stock-transfers') {
         setActionFeedback({ type: 'success', text: 'Stock transfer / self-consumption document recorded.' });
+      } else if (endpoint.includes('/manual-match')) {
+        setActionFeedback({ type: 'success', text: 'Bidirectional GSTR-2B & Purchase Register review status updated.' });
       }
       return true;
     } catch (err: any) {
@@ -149,7 +170,7 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
     }
   };
 
-  const handleMoveSalesPeriod = async (fromPeriod: string) => {
+  const handleMoveRegisterPeriod = async (registerType: string, label: string, fromPeriod: string) => {
     if (!selectedGstinId) return;
     setBusy(true);
     setError(null);
@@ -159,14 +180,14 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
         method: 'POST',
         body: JSON.stringify({
           gstRegistrationId: selectedGstinId,
-          registerType: 'sales_register',
+          registerType,
           fromPeriod,
           toPeriod: selectedPeriod,
         }),
       });
       setActionFeedback({
         type: 'success',
-        text: `Moved ${moved.movedRows} sales invoice(s) from ${fromPeriod} to ${selectedPeriod}. Click "Run Sales Tax Recalculation" to verify.`,
+        text: `Moved ${moved.movedRows} ${label} record(s) from ${fromPeriod} to ${selectedPeriod} and refreshed verification.`,
       });
       await load();
     } catch (err: any) {
@@ -175,6 +196,8 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
       setBusy(false);
     }
   };
+
+  const handleMoveSalesPeriod = (fromPeriod: string) => handleMoveRegisterPeriod('sales_register', 'sales invoice', fromPeriod);
 
   return (
     <div className="space-y-5">
@@ -206,8 +229,50 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
               <span>Run Sales Tax Recalculation</span>
             </button>
           )}
+          {viewKey === 'purchase_verification' && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() =>
+                  runAction('/api/purchases/verify', {
+                    gstinId: selectedGstinId,
+                    period: selectedPeriod,
+                    toleranceRupees: Math.max(0, Number(tolerance) || 0),
+                  })
+                }
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] text-white text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Run Purchase &amp; 2B Verification</span>
+              </button>
+              <button
+                onClick={async () => {
+                  try {
+                    await apiDownload(
+                      '/api/exports/generate',
+                      {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          reportKey: 'Purchase_Verification',
+                          gstinId: selectedGstinId,
+                          period: selectedPeriod,
+                        }),
+                      },
+                      `Purchase_Verification_${selectedPeriod}.xlsx`
+                    );
+                  } catch (err: any) {
+                    setError(err.message);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Purchase Audit Excel</span>
+              </button>
+            </div>
+          )}
           {viewKey === 'gstr2b_reconciliation' && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <label className="text-xs text-slate-500">Tolerance ₹</label>
               <input
                 type="number"
@@ -224,12 +289,80 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
                   })
                 }
                 disabled={busy}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] text-white text-xs font-medium whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0F2942] text-white text-xs font-medium whitespace-nowrap shrink-0 disabled:opacity-50"
               >
                 <Play className="w-3.5 h-3.5" />
-                <span>Run 6-Stage 2B Match</span>
+                <span>Run Bidirectional 2B ↔ Purchase Check</span>
+              </button>
+              <button
+                onClick={async () => {
+                  try {
+                    await apiDownload(
+                      '/api/exports/generate',
+                      {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          reportKey: 'GSTR2B_Reconciliation',
+                          gstinId: selectedGstinId,
+                          period: selectedPeriod,
+                        }),
+                      },
+                      `GSTR2B_Bidirectional_Reconciliation_${selectedPeriod}.xlsx`
+                    );
+                  } catch (err: any) {
+                    setError(err.message);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export 2B Reconciliation Excel</span>
               </button>
             </div>
+          )}
+          {viewKey === 'itc_verification' && (
+            <button
+              onClick={async () => {
+                try {
+                  await apiDownload(
+                    '/api/exports/generate',
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({ reportKey: 'ITC_Eligibility', gstinId: selectedGstinId, period: selectedPeriod }),
+                    },
+                    `ITC_Eligibility_${selectedPeriod}.xlsx`
+                  );
+                } catch (err: any) {
+                  setError(err.message);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export ITC Register Excel</span>
+            </button>
+          )}
+          {viewKey === 'rcm_verification' && (
+            <button
+              onClick={async () => {
+                try {
+                  await apiDownload(
+                    '/api/exports/generate',
+                    {
+                      method: 'POST',
+                      body: JSON.stringify({ reportKey: 'RCM_Verification', gstinId: selectedGstinId, period: selectedPeriod }),
+                    },
+                    `RCM_Verification_${selectedPeriod}.xlsx`
+                  );
+                } catch (err: any) {
+                  setError(err.message);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export RCM Excel</span>
+            </button>
           )}
           {viewKey === 'einvoice_reconciliation' && (
             <div className="flex flex-wrap items-center gap-2">
@@ -715,96 +848,562 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
         </div>
       )}
 
-      {/* GSTR-2B Reconciliation */}
-      {viewKey === 'gstr2b_reconciliation' && (
-        <div className="space-y-5">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
-            <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold">
-              Official Downloaded GSTR-2B vs Purchase Register (Never fabricated from books)
-            </div>
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
-                  <th className="py-2.5 px-3">Supplier &amp; GSTIN</th>
-                  <th className="py-2.5 px-3">2B Invoice No</th>
-                  <th className="py-2.5 px-3">Book Invoice No</th>
-                  <th className="py-2.5 px-3 text-right">2B Taxable</th>
-                  <th className="py-2.5 px-3 text-right">Taxable Diff</th>
-                  <th className="py-2.5 px-3">Stage</th>
-                  <th className="py-2.5 px-3">Status</th>
-                  <th className="py-2.5 px-3">Manual Review</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {(data?.records || []).map((r: any) => (
-                  <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="py-2.5 px-3">
-                      <div className="font-medium">{r.supplier_name}</div>
-                      <div className="font-mono text-[11px] text-slate-500">{r.supplier_gstin}</div>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono">{r.invoice_number}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-500">{r.book_invoice_number || '—'}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(r.taxable_paise)}</td>
-                    <td className={`py-2.5 px-3 text-right font-mono tabular-nums ${r.taxable_diff_paise !== 0 ? 'text-amber-600 font-semibold' : ''}`}>
-                      {formatINR(r.taxable_diff_paise)}
-                    </td>
-                    <td className="py-2.5 px-3 text-[11px]">{r.match_stage || '—'}</td>
-                    <td className="py-2.5 px-3 font-medium">{r.match_status}</td>
-                    <td className="py-2.5 px-3">
-                      {r.match_status !== 'Fully Matched' && (
-                        <div className="flex gap-1.5">
-                          <button
-                            onClick={() => runAction(`/api/gstr2b/${r.id}/manual-match`, { action: 'approve_match' })}
-                            title="Manually Approve Match"
-                            className="p-1 rounded bg-emerald-600 text-white"
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={() => runAction(`/api/gstr2b/${r.id}/manual-match`, { action: 'reject' })}
-                            title="Flag Supplier Correction"
-                            className="p-1 rounded bg-amber-600 text-white"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+      {/* Bidirectional GSTR-2B <-> Purchase Register Reconciliation & Problem Diagnosis */}
+      {viewKey === 'gstr2b_reconciliation' && (() => {
+        const records: any[] = data?.records || [];
+        const purchaseSide: any[] = data?.purchaseSide || [];
+        const missingIn2B: any[] = data?.missingIn2B || [];
+        const s = data?.summary || {};
+        const other2B: { return_period: string; count: number }[] = data?.otherPeriodsWith2B || [];
+        const otherPurch: { return_period: string; count: number }[] = data?.otherPeriodsWithPurchases || [];
 
-          {(data?.missingIn2B || []).length > 0 && (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
-              <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-amber-700 dark:text-amber-400">
-                Missing in Official GSTR-2B (Present in Books — Follow up with Supplier)
-              </div>
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px]">
-                    <th className="py-2 px-3">Supplier</th>
-                    <th className="py-2 px-3">Invoice No</th>
-                    <th className="py-2 px-3">Date</th>
-                    <th className="py-2 px-3 text-right">Taxable</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {data.missingIn2B.map((m: any) => (
-                    <tr key={m.id}>
-                      <td className="py-2 px-3">{m.supplier_name} ({m.supplier_gstin})</td>
-                      <td className="py-2 px-3 font-mono">{m.invoice_number}</td>
-                      <td className="py-2 px-3 font-mono">{m.invoice_date}</td>
-                      <td className="py-2 px-3 text-right font-mono tabular-nums">{formatINR(m.source_taxable_paise)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        const matchedSet = new Set([
+          'Fully Matched',
+          'Matched (Within Tolerance)',
+          'Partially Matched (Normalized Inv)',
+          'Matched via Value & Date (Verify Inv No)',
+          'Manually Approved Match',
+        ]);
+        const problem2BRecords = records.filter((r) => !matchedSet.has(r.match_status || ''));
+        const unlinkedPurchases = purchaseSide.filter((p) => !p.is_rcm_applicable && !p.matched_gstr2b_id);
+        const q = search.trim().toLowerCase();
+        const matchesQuery = (obj: any) => !q || JSON.stringify(obj).toLowerCase().includes(q);
+        const taxOf2B = (r: any) => Number(r.igst_paise || 0) + Number(r.cgst_paise || 0) + Number(r.sgst_paise || 0) + Number(r.cess_paise || 0);
+        const taxOfPurch = (p: any) =>
+          Number(p.source_igst_paise || 0) + Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0) + Number(p.source_cess_paise || 0);
+        const bookTaxOn2B = (r: any) =>
+          Number(r.book_igst_paise || 0) + Number(r.book_cgst_paise || 0) + Number(r.book_sgst_paise || 0) + Number(r.book_cess_paise || 0);
+
+        return (
+          <div className="space-y-4">
+            <div className="p-3.5 rounded-lg bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900 text-xs text-sky-900 dark:text-sky-200">
+              <strong>Bidirectional GSTR-2B ↔ Purchase Register Verification:</strong> Compares both files in both directions (<strong>GSTR-2B → Books</strong> &amp; <strong>Books → GSTR-2B</strong>) across 6 stages, pinpointing exact Taxable/IGST/CGST/SGST variance, Tax Head swaps, Date mismatches, Invoice format differences, Portal ITC = No, and Missing-in-2B ITC held u/s 16(2)(aa).
             </div>
-          )}
-        </div>
-      )}
+
+            {((records.length === 0 && other2B.length > 0) || (purchaseSide.length === 0 && otherPurch.length > 0)) && (
+              <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs space-y-2">
+                <div className="font-semibold text-amber-900 dark:text-amber-200">
+                  Cross-Period Files Detected for this GSTIN (Currently viewing Period {selectedPeriod})
+                </div>
+                {records.length === 0 && other2B.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-amber-800 dark:text-amber-300">Official GSTR-2B uploaded in:</span>
+                    {other2B.map((op) => (
+                      <div key={`2b-${op.return_period}`} className="inline-flex items-center gap-2 px-2.5 py-1 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700">
+                        <span className="font-mono font-semibold">{op.return_period} ({op.count})</span>
+                        {onSelectPeriod && (
+                          <button type="button" onClick={() => onSelectPeriod(op.return_period)} className="px-2 py-0.5 rounded bg-[#0F2942] text-white text-[11px]">
+                            Switch to {op.return_period}
+                          </button>
+                        )}
+                        <button type="button" disabled={busy} onClick={() => handleMoveRegisterPeriod('gstr2b', 'GSTR-2B', op.return_period)} className="px-2 py-0.5 rounded border border-amber-400 text-[11px]">
+                          Move 2B to {selectedPeriod}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {purchaseSide.length === 0 && otherPurch.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-amber-800 dark:text-amber-300">Purchase Register uploaded in:</span>
+                    {otherPurch.map((op) => (
+                      <div key={`pr-${op.return_period}`} className="inline-flex items-center gap-2 px-2.5 py-1 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700">
+                        <span className="font-mono font-semibold">{op.return_period} ({op.count})</span>
+                        {onSelectPeriod && (
+                          <button type="button" onClick={() => onSelectPeriod(op.return_period)} className="px-2 py-0.5 rounded bg-[#0F2942] text-white text-[11px]">
+                            Switch to {op.return_period}
+                          </button>
+                        )}
+                        <button type="button" disabled={busy} onClick={() => handleMoveRegisterPeriod('purchase_register', 'Purchase Register', op.return_period)} className="px-2 py-0.5 rounded border border-amber-400 text-[11px]">
+                          Move Purchases to {selectedPeriod}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 6 Summary Cards */}
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+              <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-500">Portal GSTR-2B</div>
+                <div className="font-mono font-bold text-base text-slate-900 dark:text-white">{s.portalCount ?? records.length}</div>
+                <div className="font-mono text-[11px] text-slate-500">Tax: {formatINR(s.portalTaxPaise || 0)}</div>
+              </div>
+              <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[11px] text-slate-500">Purchase Books</div>
+                <div className="font-mono font-bold text-base text-slate-900 dark:text-white">{s.booksCount ?? purchaseSide.length}</div>
+                <div className="font-mono text-[11px] text-slate-500">Tax: {formatINR(s.booksTaxPaise || 0)}</div>
+              </div>
+              <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900">
+                <div className="text-[11px] text-emerald-700 dark:text-emerald-400">Matched (2B ↔ Books)</div>
+                <div className="font-mono font-bold text-base text-emerald-700 dark:text-emerald-400">{s.matchedCount ?? 0}</div>
+                <div className="text-[11px] text-slate-500">Eligible for ITC</div>
+              </div>
+              <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900">
+                <div className="text-[11px] text-amber-700 dark:text-amber-400">Discrepancies / Probable</div>
+                <div className="font-mono font-bold text-base text-amber-700 dark:text-amber-400">
+                  {(s.discrepancyCount || 0) + (s.probableCount || 0)}
+                </div>
+                <div className="text-[11px] text-slate-500">{s.discrepancyCount || 0} diff · {s.probableCount || 0} probable</div>
+              </div>
+              <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900">
+                <div className="text-[11px] text-red-700 dark:text-red-400">Missing in 2B (Books → 2B)</div>
+                <div className="font-mono font-bold text-base text-red-600 dark:text-red-400">{s.missingIn2BCount ?? missingIn2B.length}</div>
+                <div className="font-mono text-[11px] text-red-600 dark:text-red-400">Held: {formatINR(s.missingIn2BTaxPaise || 0)}</div>
+              </div>
+              <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-900">
+                <div className="text-[11px] text-indigo-700 dark:text-indigo-400">Missing in Books (2B → Books)</div>
+                <div className="font-mono font-bold text-base text-indigo-700 dark:text-indigo-400">{s.missingInBooksCount || 0}</div>
+                <div className="font-mono text-[11px] text-slate-500">Tax: {formatINR(s.missingInBooksTaxPaise || 0)}</div>
+              </div>
+            </div>
+
+            {/* Segmented Sub-tabs */}
+            <div className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-slate-800 pb-2">
+              {[
+                { id: 'problems', label: `Problem Diagnosis & Discrepancies (${problem2BRecords.length + missingIn2B.length})` },
+                { id: '2b_to_books', label: `GSTR-2B → Purchase Register (${records.length})` },
+                { id: 'books_to_2b', label: `Purchase Register → GSTR-2B (${purchaseSide.length})` },
+                { id: 'summary', label: 'Summary Matrix' },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setG2bSubTab(t.id as any)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${
+                    g2bSubTab === t.id
+                      ? 'bg-[#0F2942] text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {g2bSubTab === 'problems' && (
+              <div className="space-y-4">
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+                  <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold">
+                    Where Problems Occurred: Mismatches, Probable Matches &amp; Unrecorded Portal 2B Invoices (GSTR-2B → Books)
+                  </div>
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
+                        <th className="py-2.5 px-3">Supplier &amp; GSTIN</th>
+                        <th className="py-2.5 px-3">2B Invoice / Date</th>
+                        <th className="py-2.5 px-3">Book Invoice / Date</th>
+                        <th className="py-2.5 px-3 text-right">2B Taxable / Tax</th>
+                        <th className="py-2.5 px-3 text-right">Books Taxable / Tax</th>
+                        <th className="py-2.5 px-3 text-right">Diff (Books − 2B)</th>
+                        <th className="py-2.5 px-3">Where Problem Occurred</th>
+                        <th className="py-2.5 px-3">Resolve / Link</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {problem2BRecords.filter(matchesQuery).length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-6 text-center text-slate-500">
+                            {records.length === 0
+                              ? 'Upload Official GSTR-2B (XLSX/CSV/JSON) and click "Run Bidirectional 2B ↔ Purchase Check".'
+                              : 'Zero GSTR-2B → Books discrepancies or missing-in-books records for this period.'}
+                          </td>
+                        </tr>
+                      ) : (
+                        problem2BRecords.filter(matchesQuery).map((r: any) => {
+                          const canLink = !r.matched_purchase_id || r.match_status === 'Probable Match (Review Required)';
+                          const selectedLinkId = linkSelection[r.id] || r.matched_purchase_id || '';
+                          return (
+                            <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+                              <td className="py-2.5 px-3">
+                                <div className="font-medium">{r.supplier_name}</div>
+                                <div className="font-mono text-[11px] text-slate-500">{r.supplier_gstin}</div>
+                                {String(r.itc_availability_portal || 'Yes').toLowerCase().startsWith('n') && (
+                                  <div className="text-[10px] font-semibold text-red-600">Portal ITC = No</div>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 font-mono">
+                                <div>{r.invoice_number}</div>
+                                <div className="text-[11px] text-slate-500">{r.invoice_date}</div>
+                              </td>
+                              <td className="py-2.5 px-3 font-mono">
+                                {r.book_invoice_number ? (
+                                  <>
+                                    <div>{r.book_invoice_number}</div>
+                                    <div className="text-[11px] text-slate-500">{r.book_invoice_date}</div>
+                                  </>
+                                ) : (
+                                  <span className="text-red-600 dark:text-red-400 font-semibold">NOT IN BOOKS</span>
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                                <div>{formatINR(r.taxable_paise)}</div>
+                                <div className="text-[11px] text-slate-500">Tax: {formatINR(taxOf2B(r))}</div>
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                                {r.book_taxable_paise != null ? (
+                                  <>
+                                    <div>{formatINR(r.book_taxable_paise)}</div>
+                                    <div className="text-[11px] text-slate-500">Tax: {formatINR(bookTaxOn2B(r))}</div>
+                                  </>
+                                ) : (
+                                  '—'
+                                )}
+                              </td>
+                              <td className="py-2.5 px-3 text-right font-mono tabular-nums">
+                                <div className={r.taxable_diff_paise !== 0 ? 'text-red-600 font-semibold' : ''}>
+                                  Taxable: {formatINR(r.taxable_diff_paise || 0)}
+                                </div>
+                                <div className={r.tax_diff_paise !== 0 ? 'text-red-600 font-semibold text-[11px]' : 'text-[11px] text-slate-500'}>
+                                  Tax: {formatINR(r.tax_diff_paise || 0)}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 max-w-sm">
+                                <div className="font-semibold text-amber-700 dark:text-amber-400">
+                                  {r.problem_category || r.match_status}
+                                </div>
+                                <div className="text-[11px] text-slate-700 dark:text-slate-300 mt-0.5 leading-relaxed">
+                                  {r.problem_summary || r.match_status}
+                                </div>
+                              </td>
+                              <td className="py-2.5 px-3 space-y-1.5">
+                                {canLink && unlinkedPurchases.length > 0 && (
+                                  <select
+                                    value={selectedLinkId}
+                                    onChange={(e) => setLinkSelection({ ...linkSelection, [r.id]: Number(e.target.value) })}
+                                    className="w-44 px-2 py-1 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                                  >
+                                    <option value="">Select Book Invoice...</option>
+                                    {unlinkedPurchases.map((up) => (
+                                      <option key={up.id} value={up.id}>
+                                        {up.invoice_number} ({formatINR(up.source_taxable_paise)})
+                                      </option>
+                                    ))}
+                                  </select>
+                                )}
+                                <div className="flex flex-wrap gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      runAction(`/api/gstr2b/${r.id}/manual-match`, {
+                                        action: 'approve_match',
+                                        purchaseId: selectedLinkId ? Number(selectedLinkId) : undefined,
+                                      })
+                                    }
+                                    title="Approve Match & Unlock ITC"
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-600 text-white text-[11px]"
+                                  >
+                                    <Check className="w-3 h-3" />
+                                    <span>Approve</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => runAction(`/api/gstr2b/${r.id}/manual-match`, { action: 'ims_pending' })}
+                                    className="px-2 py-1 rounded border border-amber-400 text-amber-800 dark:text-amber-300 text-[11px]"
+                                  >
+                                    IMS Pending
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => runAction(`/api/gstr2b/${r.id}/manual-match`, { action: 'reject' })}
+                                    title="Flag / Reject"
+                                    className="p-1 rounded bg-red-600 text-white"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Reverse Direction: Missing in 2B */}
+                <div className="bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/70 rounded-lg overflow-x-auto">
+                  <div className="px-4 py-2.5 border-b border-red-200 dark:border-red-900/70 bg-red-50/60 dark:bg-red-950/30 text-xs font-semibold text-red-800 dark:text-red-300">
+                    Purchase Register → GSTR-2B: Invoices Claimed in Books Missing in Official GSTR-2B ({missingIn2B.filter(matchesQuery).length})
+                  </div>
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
+                        <th className="py-2 px-3">Supplier &amp; GSTIN</th>
+                        <th className="py-2 px-3">Book Invoice No / Date</th>
+                        <th className="py-2 px-3 text-right">Book Taxable</th>
+                        <th className="py-2 px-3 text-right">Book Tax (Held)</th>
+                        <th className="py-2 px-3">Where Problem Occurred</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {missingIn2B.filter(matchesQuery).length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-6 text-center text-slate-500">
+                            All non-RCM Purchase Register invoices matched an Official GSTR-2B entry.
+                          </td>
+                        </tr>
+                      ) : (
+                        missingIn2B.filter(matchesQuery).map((m: any) => (
+                          <tr key={m.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="py-2 px-3">
+                              <div className="font-medium">{m.supplier_name}</div>
+                              <div className="font-mono text-[11px] text-slate-500">{m.supplier_gstin || 'MISSING GSTIN'}</div>
+                            </td>
+                            <td className="py-2 px-3 font-mono">
+                              <div>{m.invoice_number}</div>
+                              <div className="text-[11px] text-slate-500">{m.invoice_date}</div>
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">{formatINR(m.source_taxable_paise)}</td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums font-semibold text-red-600 dark:text-red-400">
+                              {formatINR(taxOfPurch(m))}
+                            </td>
+                            <td className="py-2 px-3 text-[11px] text-slate-700 dark:text-slate-300 max-w-md">
+                              {m.gstr2b_diff_reason || 'Not reported in Official GSTR-2B — ITC held u/s 16(2)(aa) until supplier files GSTR-1/IFF.'}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {g2bSubTab === '2b_to_books' && (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
+                      <th className="py-2.5 px-3">Supplier &amp; GSTIN</th>
+                      <th className="py-2.5 px-3">2B Invoice / Date</th>
+                      <th className="py-2.5 px-3">Book Invoice / Date</th>
+                      <th className="py-2.5 px-3 text-right">2B Taxable / Tax</th>
+                      <th className="py-2.5 px-3 text-right">Books Taxable / Tax</th>
+                      <th className="py-2.5 px-3 text-right">Diff (Books − 2B)</th>
+                      <th className="py-2.5 px-3">Stage &amp; Status</th>
+                      <th className="py-2.5 px-3">Problem Diagnosis</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {records.filter(matchesQuery).length === 0 ? (
+                      <tr><td colSpan={8} className="py-8 text-center text-slate-500">No GSTR-2B records uploaded for this GSTIN and period.</td></tr>
+                    ) : (
+                      records.filter(matchesQuery).map((r: any) => {
+                        const ok = matchedSet.has(r.match_status || '');
+                        return (
+                          <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+                            <td className="py-2 px-3">
+                              <div className="font-medium">{r.supplier_name}</div>
+                              <div className="font-mono text-[11px] text-slate-500">{r.supplier_gstin}</div>
+                            </td>
+                            <td className="py-2 px-3 font-mono">
+                              <div>{r.invoice_number}</div>
+                              <div className="text-[11px] text-slate-500">{r.invoice_date}</div>
+                            </td>
+                            <td className="py-2 px-3 font-mono">
+                              {r.book_invoice_number ? (
+                                <>
+                                  <div>{r.book_invoice_number}</div>
+                                  <div className="text-[11px] text-slate-500">{r.book_invoice_date}</div>
+                                </>
+                              ) : (
+                                <span className="text-red-600">—</span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              <div>{formatINR(r.taxable_paise)}</div>
+                              <div className="text-[11px] text-slate-500">Tax: {formatINR(taxOf2B(r))}</div>
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {r.book_taxable_paise != null ? (
+                                <>
+                                  <div>{formatINR(r.book_taxable_paise)}</div>
+                                  <div className="text-[11px] text-slate-500">Tax: {formatINR(bookTaxOn2B(r))}</div>
+                                </>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              <div className={r.taxable_diff_paise !== 0 ? 'text-amber-600 font-semibold' : ''}>{formatINR(r.taxable_diff_paise || 0)}</div>
+                              <div className={r.tax_diff_paise !== 0 ? 'text-amber-600 font-semibold text-[11px]' : 'text-[11px] text-slate-500'}>
+                                Tax: {formatINR(r.tax_diff_paise || 0)}
+                              </div>
+                            </td>
+                            <td className="py-2 px-3">
+                              <div className={`font-medium ${ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                                {r.match_status}
+                              </div>
+                              <div className="text-[10px] text-slate-500">{r.match_stage || '—'}</div>
+                            </td>
+                            <td className="py-2 px-3 text-[11px] max-w-xs text-slate-600 dark:text-slate-300">
+                              {r.problem_summary || (ok ? 'Matched cleanly' : 'Pending review')}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {g2bSubTab === 'books_to_2b' && (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
+                      <th className="py-2.5 px-3">Supplier &amp; GSTIN</th>
+                      <th className="py-2.5 px-3">Book Invoice / Date</th>
+                      <th className="py-2.5 px-3">Portal 2B Invoice / Date</th>
+                      <th className="py-2.5 px-3 text-right">Book Taxable / Tax</th>
+                      <th className="py-2.5 px-3 text-right">2B Taxable / Tax</th>
+                      <th className="py-2.5 px-3">2B Match &amp; ITC Status</th>
+                      <th className="py-2.5 px-3">Where Problem Occurred</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {purchaseSide.filter(matchesQuery).length === 0 ? (
+                      <tr><td colSpan={7} className="py-8 text-center text-slate-500">No Purchase Register invoices uploaded for this GSTIN and period.</td></tr>
+                    ) : (
+                      purchaseSide.filter(matchesQuery).map((p: any) => {
+                        const p2bTax =
+                          Number(p.portal_igst_paise || 0) +
+                          Number(p.portal_cgst_paise || 0) +
+                          Number(p.portal_sgst_paise || 0) +
+                          Number(p.portal_cess_paise || 0);
+                        const ok = matchedSet.has(p.gstr2b_match_status || '');
+                        return (
+                          <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+                            <td className="py-2 px-3">
+                              <div className="font-medium">{p.supplier_name}</div>
+                              <div className="font-mono text-[11px] text-slate-500">{p.supplier_gstin || 'MISSING'}</div>
+                            </td>
+                            <td className="py-2 px-3 font-mono">
+                              <div>{p.invoice_number}</div>
+                              <div className="text-[11px] text-slate-500">{p.invoice_date}</div>
+                            </td>
+                            <td className="py-2 px-3 font-mono">
+                              {p.portal_invoice_number ? (
+                                <>
+                                  <div>{p.portal_invoice_number}</div>
+                                  <div className="text-[11px] text-slate-500">{p.portal_invoice_date}</div>
+                                </>
+                              ) : (
+                                <span className={p.is_rcm_applicable ? 'text-slate-500' : 'text-red-600 font-semibold'}>
+                                  {p.is_rcm_applicable ? 'RCM Self-Assessed' : 'NOT IN 2B'}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              <div>{formatINR(p.source_taxable_paise)}</div>
+                              <div className="text-[11px] text-slate-500">Tax: {formatINR(taxOfPurch(p))}</div>
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums">
+                              {p.portal_taxable_paise != null ? (
+                                <>
+                                  <div>{formatINR(p.portal_taxable_paise)}</div>
+                                  <div className="text-[11px] text-slate-500">Tax: {formatINR(p2bTax)}</div>
+                                </>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="py-2 px-3">
+                              <div className={`font-medium ${ok ? 'text-emerald-700 dark:text-emerald-400' : p.gstr2b_match_status === 'Missing in GSTR-2B' ? 'text-red-600 dark:text-red-400' : 'text-amber-700 dark:text-amber-400'}`}>
+                                {p.gstr2b_match_status || 'Pending 2B Check'}
+                              </div>
+                              <div className="text-[10px] text-slate-500">ITC: {p.itc_eligibility_status}</div>
+                            </td>
+                            <td className="py-2 px-3 text-[11px] max-w-sm text-slate-600 dark:text-slate-300">
+                              {p.gstr2b_diff_reason || p.portal_problem_summary || p.verification_notes || '—'}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {g2bSubTab === 'summary' && (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
+                      <th className="py-2.5 px-4">Reconciliation Bucket</th>
+                      <th className="py-2.5 px-4 text-right">Invoices</th>
+                      <th className="py-2.5 px-4 text-right">Taxable Value</th>
+                      <th className="py-2.5 px-4 text-right">Total GST Tax</th>
+                      <th className="py-2.5 px-4">Compliance Impact</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {[
+                      {
+                        label: 'Matched (Exact / Tolerance / Normalized Inv / Approved)',
+                        rows: records.filter((r) => matchedSet.has(r.match_status || '')),
+                        txFn: (x: any) => Number(x.taxable_paise || 0),
+                        taxFn: taxOf2B,
+                        impact: 'Eligible for ITC claim u/s 16(2)(aa) (unless blocked u/s 17(5))',
+                      },
+                      {
+                        label: 'Value / Tax Head / Date Discrepancies (2B ↔ Books)',
+                        rows: records.filter(
+                          (r) => !matchedSet.has(r.match_status || '') && !['Probable Match (Review Required)', 'Missing in Purchase Register', 'Pending'].includes(r.match_status || '')
+                        ),
+                        txFn: (x: any) => Number(x.taxable_paise || 0),
+                        taxFn: taxOf2B,
+                        impact: 'Verify IGST vs CGST+SGST head, taxable amount, or date before GSTR-3B claim',
+                      },
+                      {
+                        label: 'Probable Matches (Manual Confirmation Required)',
+                        rows: records.filter((r) => r.match_status === 'Probable Match (Review Required)'),
+                        txFn: (x: any) => Number(x.taxable_paise || 0),
+                        taxFn: taxOf2B,
+                        impact: 'Held pending reviewer confirmation — never auto-claimed',
+                      },
+                      {
+                        label: 'Missing in Purchase Register (In Official 2B Only)',
+                        rows: records.filter((r) => r.match_status === 'Missing in Purchase Register'),
+                        txFn: (x: any) => Number(x.taxable_paise || 0),
+                        taxFn: taxOf2B,
+                        impact: 'Record missing purchase bill in books OR keep Pending/Reject in IMS',
+                      },
+                      {
+                        label: 'Missing in GSTR-2B (In Purchase Register Only)',
+                        rows: missingIn2B,
+                        txFn: (x: any) => Number(x.source_taxable_paise || 0),
+                        taxFn: taxOfPurch,
+                        impact: 'ITC Held u/s 16(2)(aa) — follow up with supplier for GSTR-1/IFF filing',
+                      },
+                    ].map((b) => (
+                      <tr key={b.label}>
+                        <td className="py-2.5 px-4 font-medium">{b.label}</td>
+                        <td className="py-2.5 px-4 text-right font-mono font-bold">{b.rows.length}</td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                          {formatINR(b.rows.reduce((a, x) => a + b.txFn(x), 0))}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                          {formatINR(b.rows.reduce((a, x) => a + b.taxFn(x), 0))}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300">{b.impact}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* IMS Review */}
       {viewKey === 'ims_review' && (
@@ -1392,40 +1991,270 @@ export const VerificationViews: React.FC<VerificationViewsProps> = ({
         </div>
       )}
 
-      {/* Generic fallback for Purchase, RCM */}
-      {['purchase_verification', 'rcm_verification'].includes(viewKey) && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
-          {(() => {
-            const list: any[] = data?.rows || data?.einvoices || [];
-            if (list.length === 0) {
-              return <div className="py-10 text-center text-xs text-slate-500">No records found for this GSTIN and return period.</div>;
-            }
-            const cols = Object.keys(list[0]).filter((k) => !k.endsWith('_id') && k !== 'id');
-            return (
+      {/* Purchase Register Verification */}
+      {viewKey === 'purchase_verification' && (() => {
+        const allPurch: any[] = data?.rows || [];
+        const s = data?.summary || {};
+        const otherPurch: { return_period: string; count: number }[] = data?.otherPeriodsWithPurchases || [];
+        const other2B: { return_period: string; count: number }[] = data?.otherPeriodsWith2B || [];
+        const q = search.trim().toLowerCase();
+        const isMatched2B = (r: any) =>
+          [
+            'Fully Matched',
+            'Matched (Within Tolerance)',
+            'Partially Matched (Normalized Inv)',
+            'Matched via Value & Date (Verify Inv No)',
+            'Manually Approved Match',
+          ].includes(r.gstr2b_match_status || '');
+
+        const filteredPurch = allPurch.filter((r) => {
+          if (q && !JSON.stringify(r).toLowerCase().includes(q)) return false;
+          if (purchFilter === 'issues') return r.verification_status === 'Exception' || r.gstr2b_match_status === 'Missing in GSTR-2B' || (r.gstr2b_problem_category && r.gstr2b_problem_category !== 'Manual Reviewer Approved');
+          if (purchFilter === 'missing2b') return !r.is_rcm_applicable && r.gstr2b_match_status === 'Missing in GSTR-2B';
+          if (purchFilter === 'matched') return isMatched2B(r);
+          if (purchFilter === 'rcm175') return r.is_rcm_applicable === 1 || r.sec17_5_blocked_flag === 1;
+          return true;
+        });
+
+        return (
+          <div className="space-y-4">
+            <div className="p-3.5 rounded-lg bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900 text-xs text-sky-900 dark:text-sky-200">
+              <strong>How Purchase Register Verification Works:</strong> Audits every purchase invoice across 7 statutory controls — (1) Supplier GSTIN checksum &amp; self-GSTIN check, (2) IGST vs CGST+SGST &amp; Place of Supply check, (3) Invoice total arithmetic &amp; rate sanity, (4) Cross-period duplicate claim prevention, (5) Sec 9(3)/9(4) RCM sync, (6) Sec 17(5) Blocked Credit isolation, (7) Rule 37 180-day age warning — and cross-verifies bidirectionally against Official GSTR-2B.
+            </div>
+
+            {allPurch.length === 0 && (
+              <div className="p-5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs space-y-2">
+                <div className="font-semibold text-amber-900 dark:text-amber-200">
+                  No Purchase Register invoices found for period <span className="font-mono">{selectedPeriod}</span> under this GSTIN.
+                </div>
+                {otherPurch.length > 0 ? (
+                  <div className="flex flex-wrap gap-2">
+                    {otherPurch.map((op) => (
+                      <div key={op.return_period} className="inline-flex flex-wrap items-center gap-2 px-3 py-1.5 rounded bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700">
+                        <span className="font-mono font-semibold">{op.return_period}: {op.count} purchase(s)</span>
+                        {onSelectPeriod && (
+                          <button type="button" onClick={() => onSelectPeriod(op.return_period)} className="px-2.5 py-1 rounded bg-[#0F2942] text-white text-[11px]">
+                            Switch View to {op.return_period}
+                          </button>
+                        )}
+                        <button type="button" disabled={busy} onClick={() => handleMoveRegisterPeriod('purchase_register', 'Purchase Register', op.return_period)} className="px-2.5 py-1 rounded border border-amber-400 text-[11px]">
+                          Move Purchases to {selectedPeriod}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-amber-800 dark:text-amber-300">
+                    Upload your Purchase Register in <strong>Import Registers</strong> for period <span className="font-mono">{selectedPeriod}</span>, then click <strong>Run Purchase &amp; 2B Verification</strong>.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {other2B.length > 0 && allPurch.length > 0 && allPurch.every((r) => r.gstr2b_match_status === 'Missing in GSTR-2B' || !r.gstr2b_match_status) && (
+              <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Official GSTR-2B was uploaded in {other2B.map((x) => `${x.return_period} (${x.count})`).join(', ')} while current period is {selectedPeriod}.
+                </span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handleMoveRegisterPeriod('gstr2b', 'GSTR-2B', other2B[0].return_period)}
+                  className="px-3 py-1 rounded bg-[#0F2942] text-white text-[11px]"
+                >
+                  Move GSTR-2B ({other2B[0].return_period}) to {selectedPeriod}
+                </button>
+              </div>
+            )}
+
+            {allPurch.length > 0 && (
+              <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs">
+                <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">Total Purchases</div>
+                  <div className="font-mono font-bold text-sm mt-0.5">{s.total ?? allPurch.length}</div>
+                  <div className="font-mono text-[11px] text-slate-500">{formatINR(s.totalTaxablePaise || 0)}</div>
+                </div>
+                <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">Verified / Exceptions</div>
+                  <div className="font-mono font-semibold text-xs mt-1">
+                    <span className="text-emerald-600">{s.verified || 0}</span> / <span className="text-red-600">{s.exceptions || 0}</span>
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">Matched in GSTR-2B</div>
+                  <div className="font-mono font-bold text-sm text-emerald-700 dark:text-emerald-400 mt-0.5">{s.matchedIn2B || 0}</div>
+                </div>
+                <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">Missing in GSTR-2B</div>
+                  <div className={`font-mono font-bold text-sm mt-0.5 ${(s.missingIn2B || 0) > 0 ? 'text-red-600' : 'text-slate-900 dark:text-white'}`}>
+                    {s.missingIn2B || 0}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">RCM / Sec 17(5) Blocked</div>
+                  <div className="font-mono font-semibold text-xs mt-1">
+                    {s.rcm || 0} RCM · <span className="text-amber-600">{s.blocked175 || 0} Blocked</span>
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">Total Book Input Tax</div>
+                  <div className="font-mono font-bold text-xs mt-1">{formatINR(s.totalTaxPaise || 0)}</div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              {[
+                { id: 'all', label: `All Purchases (${allPurch.length})` },
+                { id: 'issues', label: `Problems & Exceptions (${allPurch.filter((r) => r.verification_status === 'Exception' || r.gstr2b_match_status === 'Missing in GSTR-2B').length})` },
+                { id: 'missing2b', label: `Missing in GSTR-2B (${s.missingIn2B || 0})` },
+                { id: 'matched', label: `Matched with 2B (${s.matchedIn2B || 0})` },
+                { id: 'rcm175', label: `RCM / Sec 17(5) Blocked (${allPurch.filter((r) => r.is_rcm_applicable === 1 || r.sec17_5_blocked_flag === 1).length})` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPurchFilter(tab.id as any)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium ${
+                    purchFilter === tab.id
+                      ? 'bg-[#0F2942] text-white'
+                      : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
-                    {cols.map((c) => (
-                      <th key={c} className="py-2.5 px-3 whitespace-nowrap capitalize">{c.replace(/_paise$/, '').replace(/_/g, ' ')}</th>
-                    ))}
+                    <th className="py-2.5 px-3">Invoice No / Date</th>
+                    <th className="py-2.5 px-3">Supplier &amp; GSTIN</th>
+                    <th className="py-2.5 px-3">Category / Flags</th>
+                    <th className="py-2.5 px-3 text-right">Book Taxable &amp; GST</th>
+                    <th className="py-2.5 px-3 text-right">Portal 2B Taxable &amp; GST</th>
+                    <th className="py-2.5 px-3">Purchase Audit &amp; 2B Status</th>
+                    <th className="py-2.5 px-3">ITC Eligibility</th>
+                    <th className="py-2.5 px-3">Where Problem Occurred / Audit Notes</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {list
-                    .filter((r) => JSON.stringify(r).toLowerCase().includes(search.toLowerCase()))
-                    .map((r, idx) => (
-                      <tr key={r.id || idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        {cols.map((c) => (
-                          <td key={c} className="py-2 px-3 font-mono text-[11px] whitespace-nowrap tabular-nums">
-                            {c.endsWith('_paise') ? formatINR(r[c]) : String(r[c] ?? '—')}
+                  {filteredPurch.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-8 text-center text-slate-500">
+                        {allPurch.length === 0 ? 'No purchases in this period.' : 'No purchases match the active filter.'}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredPurch.map((r: any) => {
+                      const bTax = Number(r.source_igst_paise || 0) + Number(r.source_cgst_paise || 0) + Number(r.source_sgst_paise || 0) + Number(r.source_cess_paise || 0);
+                      const pTax = Number(r.gstr2b_igst_paise || 0) + Number(r.gstr2b_cgst_paise || 0) + Number(r.gstr2b_sgst_paise || 0) + Number(r.gstr2b_cess_paise || 0);
+                      const diagText = [r.verification_notes, r.gstr2b_diff_reason].filter(Boolean).join(' | ');
+                      return (
+                        <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
+                          <td className="py-2 px-3 font-mono">
+                            <div className="font-medium">{r.invoice_number}</div>
+                            <div className="text-[11px] text-slate-500">{r.invoice_date}</div>
                           </td>
-                        ))}
-                      </tr>
-                    ))}
+                          <td className="py-2 px-3">
+                            <div className="font-medium">{r.supplier_name}</div>
+                            <div className="font-mono text-[11px] text-slate-500">{r.supplier_gstin || 'MISSING'}</div>
+                            {r.gstin_valid_flag === 0 && <div className="text-[10px] text-red-600 font-semibold">Invalid GSTIN</div>}
+                          </td>
+                          <td className="py-2 px-3">
+                            <div>{r.expense_category}</div>
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {r.is_rcm_applicable ? 'RCM ' : ''}
+                              {r.sec17_5_blocked_flag ? 'Sec 17(5) Blocked ' : ''}
+                              {r.is_capital_goods ? 'CapEx' : ''}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            <div>{formatINR(r.source_taxable_paise)}</div>
+                            <div className="text-[11px] text-slate-500">
+                              I:{formatINR(r.source_igst_paise)} · C+S:{formatINR((r.source_cgst_paise || 0) + (r.source_sgst_paise || 0))}
+                            </div>
+                            <div className="text-[11px] font-semibold">Tax: {formatINR(bTax)}</div>
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {r.gstr2b_taxable_paise != null ? (
+                              <>
+                                <div>{formatINR(r.gstr2b_taxable_paise)}</div>
+                                <div className="text-[11px] text-slate-500">Tax: {formatINR(pTax)}</div>
+                              </>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3">
+                            <div className={`font-medium ${r.verification_status === 'Exception' ? 'text-red-600 dark:text-red-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+                              {r.verification_status || 'Pending'}
+                            </div>
+                            <div className={`text-[11px] ${isMatched2B(r) ? 'text-emerald-700 dark:text-emerald-400' : r.gstr2b_match_status === 'Missing in GSTR-2B' ? 'text-red-600' : 'text-amber-700'}`}>
+                              2B: {r.gstr2b_match_status || 'Pending 2B Check'}
+                            </div>
+                          </td>
+                          <td className="py-2 px-3 font-medium">{r.itc_eligibility_status || 'Pending Verification'}</td>
+                          <td className="py-2 px-3 text-[11px] max-w-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                            {diagText || 'Click "Run Purchase & 2B Verification" to evaluate all controls.'}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
-            );
-          })()}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* RCM Verification */}
+      {viewKey === 'rcm_verification' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold">
+                <th className="py-2.5 px-3">Supplier Name &amp; GSTIN</th>
+                <th className="py-2.5 px-3">Supply Nature</th>
+                <th className="py-2.5 px-3">Statutory Rule</th>
+                <th className="py-2.5 px-3 text-right">Taxable Value</th>
+                <th className="py-2.5 px-3 text-right">IGST Liability</th>
+                <th className="py-2.5 px-3 text-right">CGST Liability</th>
+                <th className="py-2.5 px-3 text-right">SGST Liability</th>
+                <th className="py-2.5 px-3">Verification Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              {(data?.rows || []).length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="py-10 text-center text-slate-500">
+                    No Reverse Charge (Sec 9(3) / 9(4)) liabilities recorded for this GSTIN and return period.
+                  </td>
+                </tr>
+              ) : (
+                (data?.rows || [])
+                  .filter((r: any) => !search.trim() || JSON.stringify(r).toLowerCase().includes(search.toLowerCase()))
+                  .map((r: any) => (
+                    <tr key={r.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="py-2.5 px-3">
+                        <div className="font-medium">{r.supplier_name}</div>
+                        <div className="font-mono text-[11px] text-slate-500">{r.supplier_gstin || 'Unregistered Vendor'}</div>
+                      </td>
+                      <td className="py-2.5 px-3">{r.supply_nature}</td>
+                      <td className="py-2.5 px-3 text-[11px] text-slate-600 dark:text-slate-300">{r.rcm_rule_citation}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(r.taxable_paise)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(r.igst_liability_paise)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(r.cgst_liability_paise)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(r.sgst_liability_paise)}</td>
+                      <td className="py-2.5 px-3 font-medium">{r.verification_status}</td>
+                    </tr>
+                  ))
+              )}
+            </tbody>
+          </table>
         </div>
       )}
       {/* Supply Classification & Party Clarification Modal */}

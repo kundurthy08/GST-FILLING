@@ -8,6 +8,7 @@ interface DashboardViewProps {
   selectedPeriod: string;
   onNavigate: (key: NavKey) => void;
   onRefreshContext: () => void;
+  onSelectPeriod?: (period: string) => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -15,6 +16,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   selectedPeriod,
   onNavigate,
   onRefreshContext,
+  onSelectPeriod,
 }) => {
   const [data, setData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -79,6 +81,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }
 
   const k = data?.kpis || {};
+  const g2bOv = data?.gstr2bOverview || {};
   const trends: any[] = data?.monthlyTrends || [];
   const maxTrend = Math.max(1, ...trends.map((t) => Number(t.taxable || 0)));
 
@@ -96,10 +99,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       target: 'gstr1_preparation',
     },
     {
-      label: 'Net Eligible ITC',
-      value: formatINR(k.eligibleItc),
-      sub: `Avail ${formatShortINR(k.itcAvailable)} · Ineligible ${formatShortINR(k.ineligibleItc)}`,
-      target: 'itc_verification',
+      label: 'Official GSTR-2B ITC Uploaded',
+      value: formatINR(k.gstr2bTax),
+      sub: `${k.gstr2bCount || 0} 2B docs · Portal Eligible ${formatShortINR(k.gstr2bItcEligiblePortal)} · Net Books ITC ${formatShortINR(k.eligibleItc)}`,
+      target: 'gstr2b_reconciliation',
     },
     {
       label: 'Estimated Cash Tax Payable',
@@ -110,12 +113,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   ];
 
   const secondaryMetrics: { label: string; value: string; target: NavKey; alert?: boolean }[] = [
-    { label: 'Purchase Value', value: formatShortINR(k.purchaseValue), target: 'purchase_verification' },
-    { label: 'Total Purchase Invoices', value: String(k.totalPurchaseInvoices || 0), target: 'purchase_verification' },
+    { label: 'Purchase Value / Tax', value: `${formatShortINR(k.purchaseValue)} / ${formatShortINR(k.purchaseTax)}`, target: 'purchase_verification' },
+    { label: 'Purchase Docs (Exc)', value: `${k.totalPurchaseInvoices || 0} (${k.purchaseExceptionCount || 0})`, target: 'purchase_verification', alert: (k.purchaseExceptionCount || 0) > 0 },
     { label: 'GSTR-2B Matched', value: String(k.matchedInvoices || 0), target: 'gstr2b_reconciliation' },
-    { label: 'GSTR-2B Unmatched / Review', value: String(k.unmatchedInvoices || 0), target: 'gstr2b_reconciliation', alert: (k.unmatchedInvoices || 0) > 0 },
-    { label: 'ITC Reversals / Reclaims', value: `${formatShortINR(k.itcReversals)} / ${formatShortINR(k.itcReclaims)}`, target: 'itc_verification' },
-    { label: 'Cess Liability', value: formatShortINR(k.cessLiability), target: 'gstr3b_preparation' },
+    { label: '2B Discrepancies / Probable', value: `${k.gstr2bDiscrepancies || 0} / ${k.gstr2bProbable || 0}`, target: 'gstr2b_reconciliation', alert: (k.gstr2bDiscrepancies || 0) > 0 },
+    { label: 'Missing in 2B (Books→2B)', value: String(k.purchaseMissingIn2B || 0), target: 'gstr2b_reconciliation', alert: (k.purchaseMissingIn2B || 0) > 0 },
+    { label: 'Missing in Books (2B→Books)', value: String(k.gstr2bMissingInBooks || 0), target: 'gstr2b_reconciliation', alert: (k.gstr2bMissingInBooks || 0) > 0 },
     { label: 'Critical Exceptions', value: String(k.criticalExceptions || 0), target: 'audit_exceptions', alert: (k.criticalExceptions || 0) > 0 },
     { label: 'Pending Approvals', value: String(k.pendingApprovals || 0), target: 'historical_returns' },
   ];
@@ -128,7 +131,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             Compliance Overview
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Click any compliance figure to drill down directly to source invoices and audit logs.
+            Click any compliance figure to drill down directly to source invoices, 2B diagnostics, and audit logs.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -185,6 +188,115 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </button>
         ))}
+      </div>
+
+      {/* GSTR-2B & Purchase Bidirectional Reconciliation Summary Panel */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+        <div className="px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/40">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+              GSTR-2B &amp; Purchase Register Bidirectional Verification (Period {selectedPeriod})
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Cross-checks Purchase Books → GSTR-2B and GSTR-2B → Purchase Books, plus Sec 16(2)(aa), Sec 17(5) &amp; RCM controls.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => onNavigate('purchase_verification')}
+              className="px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium"
+            >
+              Verify Purchase Register →
+            </button>
+            <button
+              onClick={() => onNavigate('gstr2b_reconciliation')}
+              className="px-3 py-1.5 rounded bg-[#0F2942] hover:bg-[#163A5F] text-white text-xs font-medium"
+            >
+              Inspect 2B Problem Diagnosis →
+            </button>
+          </div>
+        </div>
+
+        <div className="p-4 grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+          <div className="p-3 rounded border border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500">Portal GSTR-2B</div>
+            <div className="font-mono font-bold text-sm mt-0.5">{g2bOv.portalCount || 0} invoices</div>
+            <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+              Taxable {formatShortINR(g2bOv.portalTaxable)} · Tax {formatShortINR(g2bOv.portalTax)}
+            </div>
+          </div>
+          <div className="p-3 rounded border border-slate-200 dark:border-slate-800">
+            <div className="text-[11px] text-slate-500">Purchase Register (Books)</div>
+            <div className="font-mono font-bold text-sm mt-0.5">{g2bOv.purchaseCount || 0} invoices</div>
+            <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+              Taxable {formatShortINR(g2bOv.purchaseTaxable)} · Tax {formatShortINR(g2bOv.purchaseTax)}
+            </div>
+          </div>
+          <div className="p-3 rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50/40 dark:bg-emerald-950/20">
+            <div className="text-[11px] text-emerald-700 dark:text-emerald-300">Matched (2B ↔ Books)</div>
+            <div className="font-mono font-bold text-sm text-emerald-700 dark:text-emerald-300 mt-0.5">
+              {g2bOv.matchedCount || 0}
+            </div>
+            <div className="text-[11px] text-emerald-700/80 dark:text-emerald-400">Net Eligible ITC {formatShortINR(k.eligibleItc)}</div>
+          </div>
+          <div className="p-3 rounded border border-amber-200 dark:border-amber-900 bg-amber-50/40 dark:bg-amber-950/20">
+            <div className="text-[11px] text-amber-800 dark:text-amber-300">Value / Tax / Date Mismatches</div>
+            <div className="font-mono font-bold text-sm text-amber-800 dark:text-amber-300 mt-0.5">
+              {(g2bOv.discrepancyCount || 0) + (g2bOv.probableCount || 0)}
+            </div>
+            <div className="text-[11px] text-amber-700 dark:text-amber-400">
+              {g2bOv.discrepancyCount || 0} discrepancy · {g2bOv.probableCount || 0} probable
+            </div>
+          </div>
+          <div className="p-3 rounded border border-red-200 dark:border-red-900 bg-red-50/40 dark:bg-red-950/20">
+            <div className="text-[11px] text-red-700 dark:text-red-300">Books → 2B: Missing in 2B</div>
+            <div className="font-mono font-bold text-sm text-red-700 dark:text-red-300 mt-0.5">
+              {g2bOv.missingIn2BCount || 0}
+            </div>
+            <div className="font-mono text-[11px] text-red-600 dark:text-red-400">
+              Held u/s 16(2)(aa): {formatShortINR(g2bOv.missingIn2BTax)}
+            </div>
+          </div>
+          <div className="p-3 rounded border border-indigo-200 dark:border-indigo-900 bg-indigo-50/40 dark:bg-indigo-950/20">
+            <div className="text-[11px] text-indigo-800 dark:text-indigo-300">2B → Books: Unrecorded in Books</div>
+            <div className="font-mono font-bold text-sm text-indigo-800 dark:text-indigo-300 mt-0.5">
+              {g2bOv.missingInBooksCount || 0}
+            </div>
+            <div className="text-[11px] text-indigo-700 dark:text-indigo-400">
+              Blocked 17(5): {k.purchaseBlocked175Count || 0} · RCM: {k.purchaseRcmCount || 0}
+            </div>
+          </div>
+        </div>
+
+        {(((g2bOv.portalCount || 0) === 0 && (g2bOv.g2bOtherPeriods || []).length > 0) ||
+          ((g2bOv.purchaseCount || 0) === 0 && (g2bOv.purchaseOtherPeriods || []).length > 0)) && (
+          <div className="px-4 pb-4">
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="text-amber-900 dark:text-amber-200">
+                <strong>Cross-Period Notice:</strong>{' '}
+                {(g2bOv.portalCount || 0) === 0 && (g2bOv.g2bOtherPeriods || []).length > 0 && (
+                  <span>
+                    GSTR-2B uploaded in {(g2bOv.g2bOtherPeriods || []).map((x: any) => `${x.return_period} (${x.count})`).join(', ')}.{' '}
+                  </span>
+                )}
+                {(g2bOv.purchaseCount || 0) === 0 && (g2bOv.purchaseOtherPeriods || []).length > 0 && (
+                  <span>
+                    Purchase Register uploaded in {(g2bOv.purchaseOtherPeriods || []).map((x: any) => `${x.return_period} (${x.count})`).join(', ')}.
+                  </span>
+                )}
+              </div>
+              {onSelectPeriod && ((g2bOv.g2bOtherPeriods || [])[0] || (g2bOv.purchaseOtherPeriods || [])[0]) && (
+                <button
+                  type="button"
+                  onClick={() => onSelectPeriod((g2bOv.g2bOtherPeriods?.[0] || g2bOv.purchaseOtherPeriods?.[0]).return_period)}
+                  className="px-3 py-1 rounded bg-[#0F2942] text-white text-[11px] font-medium"
+                >
+                  Switch to {(g2bOv.g2bOtherPeriods?.[0] || g2bOv.purchaseOtherPeriods?.[0]).return_period}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Clear Actionable Critical & High Exceptions Breakdown */}
@@ -262,7 +374,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                   <th className="py-2.5 px-4">GSTIN</th>
                   <th className="py-2.5 px-4">State</th>
-                  <th className="py-2.5 px-4 text-right">Sales Inv</th>
+                  <th className="py-2.5 px-4 text-right">Sales</th>
+                  <th className="py-2.5 px-4 text-right">Purch / 2B</th>
                   <th className="py-2.5 px-4 text-right">Critical Exc</th>
                   <th className="py-2.5 px-4">Workflow Stage</th>
                   <th className="py-2.5 px-4">GSTR-3B ARN</th>
@@ -271,7 +384,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
                 {(data?.gstinStatus || []).length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-500">
+                    <td colSpan={7} className="py-8 text-center text-slate-500">
                       No GSTIN registrations configured yet. Open GSTIN Master or load synthetic pilot data.
                     </td>
                   </tr>
@@ -281,6 +394,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <td className="py-2.5 px-4 font-mono font-medium text-slate-900 dark:text-slate-100">{row.gstin}</td>
                       <td className="py-2.5 px-4 text-slate-600 dark:text-slate-300">{row.state_name}</td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">{row.sales_count}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                        {row.purchase_count || 0} / {row.g2b_count || 0}
+                      </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                         {row.critical_count > 0 ? (
                           <span className="inline-flex items-center gap-1 text-red-600 dark:text-red-400 font-semibold">

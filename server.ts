@@ -39,6 +39,7 @@ import {
 } from './server/engines/importEngine.ts';
 import {
   runSalesVerification,
+  runPurchaseVerification,
   runGstr2bReconciliation,
   runIrnAndEwayBillVerification,
   prepareGstr1Return,
@@ -445,21 +446,58 @@ async function startServer() {
       )
       .get(...args) as any;
 
-    const g2bStats = db
+    const g2bAgg = db
       .prepare(
-        `SELECT
-           SUM(CASE WHEN match_status LIKE '%Matched%' THEN 1 ELSE 0 END) as matched,
-           SUM(CASE WHEN match_status NOT LIKE '%Matched%' THEN 1 ELSE 0 END) as unmatched
+        `SELECT COUNT(*) as total_count,
+                COALESCE(SUM(taxable_paise), 0) as total_taxable,
+                COALESCE(SUM(igst_paise + cgst_paise + sgst_paise + cess_paise), 0) as total_tax,
+                COALESCE(SUM(CASE WHEN LOWER(COALESCE(itc_availability_portal, 'Yes')) LIKE 'y%' THEN igst_paise + cgst_paise + sgst_paise + cess_paise ELSE 0 END), 0) as itc_eligible_portal,
+                SUM(CASE WHEN match_status IN ('Fully Matched', 'Matched (Within Tolerance)', 'Partially Matched (Normalized Inv)', 'Matched via Value & Date (Verify Inv No)', 'Manually Approved Match') THEN 1 ELSE 0 END) as matched,
+                SUM(CASE WHEN match_status LIKE 'Value / Tax Discrepancy%' OR match_status LIKE 'Date / Header Discrepancy%' OR match_status = 'Portal ITC Marked Ineligible' OR match_status = 'Pending Supplier Correction' THEN 1 ELSE 0 END) as discrepancies,
+                SUM(CASE WHEN match_status = 'Probable Match (Review Required)' THEN 1 ELSE 0 END) as probable,
+                SUM(CASE WHEN match_status = 'Missing in Purchase Register' THEN 1 ELSE 0 END) as missing_in_books,
+                SUM(CASE WHEN match_status NOT IN ('Fully Matched', 'Matched (Within Tolerance)', 'Partially Matched (Normalized Inv)', 'Matched via Value & Date (Verify Inv No)', 'Manually Approved Match') THEN 1 ELSE 0 END) as unmatched
          FROM gstr2b_records WHERE return_period = ? ${whereGstin}`
       )
       .get(...args) as any;
+
+    const purchDiag = db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN verification_status = 'Verified' THEN 1 ELSE 0 END) as verified_count,
+           SUM(CASE WHEN verification_status = 'Exception' THEN 1 ELSE 0 END) as exception_count,
+           SUM(CASE WHEN is_rcm_applicable = 1 THEN 1 ELSE 0 END) as rcm_count,
+           SUM(CASE WHEN sec17_5_blocked_flag = 1 THEN 1 ELSE 0 END) as blocked_175_count,
+           SUM(CASE WHEN is_rcm_applicable = 0 AND gstr2b_match_status = 'Missing in GSTR-2B' THEN 1 ELSE 0 END) as missing_in_2b_count,
+           COALESCE(SUM(CASE WHEN is_rcm_applicable = 0 AND gstr2b_match_status = 'Missing in GSTR-2B' THEN source_igst_paise + source_cgst_paise + source_sgst_paise + source_cess_paise ELSE 0 END), 0) as missing_in_2b_tax
+         FROM purchase_invoices WHERE return_period = ? ${whereGstin}`
+      )
+      .get(...args) as any;
+
+    const g2bOtherPeriods = db
+      .prepare(
+        `SELECT return_period, COUNT(*) as count
+         FROM gstr2b_records
+         WHERE return_period != ? ${whereGstin}
+         GROUP BY return_period ORDER BY return_period DESC`
+      )
+      .all(...args);
+
+    const purchaseOtherPeriods = db
+      .prepare(
+        `SELECT return_period, COUNT(*) as count
+         FROM purchase_invoices
+         WHERE return_period != ? ${whereGstin}
+         GROUP BY return_period ORDER BY return_period DESC`
+      )
+      .all(...args);
 
     const itcAgg = db
       .prepare(
         `SELECT
            COALESCE(SUM(igst_paise + cgst_paise + sgst_paise + cess_paise), 0) as total_avail,
            COALESCE(SUM(CASE WHEN eligibility_status IN ('Eligible', 'Reclaimed') THEN igst_paise + cgst_paise + sgst_paise + cess_paise ELSE 0 END), 0) as eligible,
-           COALESCE(SUM(CASE WHEN eligibility_status IN ('Ineligible', 'Blocked Sec 17(5)', 'Pending Verification') THEN igst_paise + cgst_paise + sgst_paise + cess_paise ELSE 0 END), 0) as ineligible
+           COALESCE(SUM(CASE WHEN eligibility_status IN ('Ineligible', 'Blocked Sec 17(5)', 'Pending Verification', 'Pending Supplier Reporting') THEN igst_paise + cgst_paise + sgst_paise + cess_paise ELSE 0 END), 0) as ineligible
          FROM itc_register WHERE return_period = ? ${whereGstin}`
       )
       .get(...args) as any;
@@ -503,11 +541,13 @@ async function startServer() {
         `SELECT g.id, g.gstin, g.state_name, COALESCE(rp.status, 'Not Started') as period_status,
                 rp.gstr1_arn, rp.gstr3b_arn,
                 (SELECT COUNT(*) FROM sales_invoices s WHERE s.gst_registration_id = g.id AND s.return_period = ?) as sales_count,
+                (SELECT COUNT(*) FROM gstr2b_records g2 WHERE g2.gst_registration_id = g.id AND g2.return_period = ?) as g2b_count,
+                (SELECT COUNT(*) FROM purchase_invoices p2 WHERE p2.gst_registration_id = g.id AND p2.return_period = ?) as purchase_count,
                 (SELECT COUNT(*) FROM audit_exceptions ae WHERE ae.gst_registration_id = g.id AND ae.return_period = ? AND ae.severity = 'Critical' AND ae.status NOT IN ('Resolved', 'Approved explanation', 'Corrected')) as critical_count
          FROM gst_registrations g
          LEFT JOIN return_periods rp ON rp.gst_registration_id = g.id AND rp.return_period = ?`
       )
-      .all(period, period, period);
+      .all(period, period, period, period, period);
 
     const criticalList = db
       .prepare(
@@ -545,6 +585,7 @@ async function startServer() {
       kpis: {
         taxableSales: salesAgg.taxable,
         purchaseValue: purAgg.taxable,
+        purchaseTax: purAgg.tax,
         igstLiability: salesAgg.igst,
         cgstLiability: salesAgg.cgst,
         sgstLiability: salesAgg.sgst,
@@ -559,12 +600,42 @@ async function startServer() {
         estimatedCashPayable: estCashPayable,
         totalSalesInvoices: salesAgg.count,
         totalPurchaseInvoices: purAgg.count,
-        matchedInvoices: g2bStats.matched || 0,
-        unmatchedInvoices: g2bStats.unmatched || 0,
+        gstr2bCount: g2bAgg.total_count || 0,
+        gstr2bTaxable: g2bAgg.total_taxable || 0,
+        gstr2bTax: g2bAgg.total_tax || 0,
+        gstr2bItcEligiblePortal: g2bAgg.itc_eligible_portal || 0,
+        matchedInvoices: g2bAgg.matched || 0,
+        unmatchedInvoices: g2bAgg.unmatched || 0,
+        gstr2bDiscrepancies: g2bAgg.discrepancies || 0,
+        gstr2bProbable: g2bAgg.probable || 0,
+        gstr2bMissingInBooks: g2bAgg.missing_in_books || 0,
+        purchaseMissingIn2B: purchDiag.missing_in_2b_count || 0,
+        purchaseMissingIn2BTax: purchDiag.missing_in_2b_tax || 0,
+        purchaseVerifiedCount: purchDiag.verified_count || 0,
+        purchaseExceptionCount: purchDiag.exception_count || 0,
+        purchaseRcmCount: purchDiag.rcm_count || 0,
+        purchaseBlocked175Count: purchDiag.blocked_175_count || 0,
         duplicateInvoices: 0,
         criticalExceptions: excAgg.critical_open || 0,
         totalExceptions: excAgg.total_exceptions || 0,
         pendingApprovals: pendingApprovals.length,
+      },
+      gstr2bOverview: {
+        portalCount: g2bAgg.total_count || 0,
+        portalTaxable: g2bAgg.total_taxable || 0,
+        portalTax: g2bAgg.total_tax || 0,
+        portalEligibleItc: g2bAgg.itc_eligible_portal || 0,
+        purchaseCount: purAgg.count || 0,
+        purchaseTaxable: purAgg.taxable || 0,
+        purchaseTax: purAgg.tax || 0,
+        matchedCount: g2bAgg.matched || 0,
+        discrepancyCount: g2bAgg.discrepancies || 0,
+        probableCount: g2bAgg.probable || 0,
+        missingInBooksCount: g2bAgg.missing_in_books || 0,
+        missingIn2BCount: purchDiag.missing_in_2b_count || 0,
+        missingIn2BTax: purchDiag.missing_in_2b_tax || 0,
+        g2bOtherPeriods,
+        purchaseOtherPeriods,
       },
       gstinStatus,
       criticalList,
@@ -1111,15 +1182,22 @@ async function startServer() {
       return;
     }
     try {
+      const regTypeStr = String(registerType);
+      const gstRegIdNum = Number(gstRegistrationId);
+      const toPeriodStr = String(toPeriod);
       const out = moveRegisterPeriod(
-        Number(gstRegistrationId),
-        String(registerType),
+        gstRegIdNum,
+        regTypeStr,
         String(fromPeriod),
-        String(toPeriod),
+        toPeriodStr,
         u.userId,
         u.username
       );
-      res.json({ ok: true, ...out });
+      let verificationSummary: any = null;
+      if (regTypeStr === 'purchase_register' || regTypeStr === 'gstr2b') {
+        verificationSummary = runGstr2bReconciliation(gstRegIdNum, toPeriodStr, 100, u.userId, u.username);
+      }
+      res.json({ ok: true, ...out, verificationSummary });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -1491,14 +1569,17 @@ async function startServer() {
 
     try {
       const mapping = JSON.parse(String(req.body.mapping || '{}'));
+      const regTypeStr = String(req.body.registerType || 'sales_register');
+      const gstRegIdNum = Number(req.body.gstRegistrationId);
+      const periodStr = String(req.body.returnPeriod || '102026');
       const result = commitRegisterImport({
         buffer: fileBuffer,
         originalFilename: origFilename,
         worksheetName: String(req.body.worksheetName || ''),
         headerRow: Number(req.body.headerRow || 1),
-        gstRegistrationId: Number(req.body.gstRegistrationId),
-        returnPeriod: String(req.body.returnPeriod || '102026'),
-        registerType: String(req.body.registerType || 'sales_register'),
+        gstRegistrationId: gstRegIdNum,
+        returnPeriod: periodStr,
+        registerType: regTypeStr,
         mapping,
         saveProfileName: req.body.saveProfileName ? String(req.body.saveProfileName) : undefined,
         updateProfileId: req.body.updateProfileId ? Number(req.body.updateProfileId) : undefined,
@@ -1506,7 +1587,17 @@ async function startServer() {
         actorUserId: u.userId,
         actorUsername: u.username,
       });
-      res.json(result);
+
+      let verificationSummary: any = null;
+      if ((regTypeStr === 'purchase_register' || regTypeStr === 'gstr2b') && result.importedRows > 0) {
+        try {
+          verificationSummary = runGstr2bReconciliation(gstRegIdNum, periodStr, 100, u.userId, u.username);
+        } catch {
+          // Do not block commit response if reconciliation auto-run hits an edge case
+        }
+      }
+
+      res.json({ ...result, verificationSummary });
     } catch (err: any) {
       res.status(400).json({ error: err.message });
     }
@@ -1896,13 +1987,97 @@ async function startServer() {
     const gstinId = Number(req.query.gstinId);
     const period = String(req.query.period || '102026');
     if (!Number.isFinite(gstinId) || gstinId <= 0) {
-      res.json({ rows: [] });
+      res.json({ rows: [], summary: null, otherPeriodsWithPurchases: [], otherPeriodsWith2B: [] });
       return;
     }
     const rows = db
-      .prepare('SELECT * FROM purchase_invoices WHERE gst_registration_id = ? AND return_period = ? ORDER BY invoice_date')
+      .prepare(
+        `SELECT p.*,
+                g.invoice_number as gstr2b_invoice_number,
+                g.invoice_date as gstr2b_invoice_date,
+                g.taxable_paise as gstr2b_taxable_paise,
+                g.igst_paise as gstr2b_igst_paise,
+                g.cgst_paise as gstr2b_cgst_paise,
+                g.sgst_paise as gstr2b_sgst_paise,
+                g.cess_paise as gstr2b_cess_paise,
+                g.itc_availability_portal as gstr2b_itc_available,
+                g.problem_category as gstr2b_problem_category,
+                g.problem_summary as gstr2b_problem_summary
+         FROM purchase_invoices p
+         LEFT JOIN gstr2b_records g ON g.id = p.matched_gstr2b_id
+         WHERE p.gst_registration_id = ? AND p.return_period = ?
+         ORDER BY p.invoice_date, p.invoice_number`
+      )
+      .all(gstinId, period) as any[];
+
+    const otherPeriodsWithPurchases = db
+      .prepare(
+        `SELECT return_period, COUNT(*) as count
+         FROM purchase_invoices
+         WHERE gst_registration_id = ? AND return_period != ?
+         GROUP BY return_period ORDER BY return_period DESC`
+      )
       .all(gstinId, period);
-    res.json({ rows });
+    const otherPeriodsWith2B = db
+      .prepare(
+        `SELECT return_period, COUNT(*) as count
+         FROM gstr2b_records
+         WHERE gst_registration_id = ? AND return_period != ?
+         GROUP BY return_period ORDER BY return_period DESC`
+      )
+      .all(gstinId, period);
+
+    const summary = {
+      total: rows.length,
+      verified: rows.filter((r) => r.verification_status === 'Verified').length,
+      exceptions: rows.filter((r) => r.verification_status === 'Exception').length,
+      pending: rows.filter((r) => !['Verified', 'Exception'].includes(r.verification_status || '')).length,
+      rcm: rows.filter((r) => r.is_rcm_applicable === 1).length,
+      blocked175: rows.filter((r) => r.sec17_5_blocked_flag === 1).length,
+      matchedIn2B: rows.filter((r) =>
+        ['Fully Matched', 'Matched (Within Tolerance)', 'Partially Matched (Normalized Inv)', 'Matched via Value & Date (Verify Inv No)', 'Manually Approved Match'].includes(
+          r.gstr2b_match_status || ''
+        )
+      ).length,
+      missingIn2B: rows.filter((r) => !r.is_rcm_applicable && r.gstr2b_match_status === 'Missing in GSTR-2B').length,
+      totalTaxablePaise: rows.reduce((a, r) => a + Number(r.source_taxable_paise || 0), 0),
+      totalTaxPaise: rows.reduce(
+        (a, r) => a + Number(r.source_igst_paise || 0) + Number(r.source_cgst_paise || 0) + Number(r.source_sgst_paise || 0) + Number(r.source_cess_paise || 0),
+        0
+      ),
+    };
+    res.json({ rows, summary, otherPeriodsWithPurchases, otherPeriodsWith2B });
+  });
+
+  app.post('/api/purchases/verify', requireAuth, requirePerm('can_prepare'), (req, res) => {
+    const u = (req as any).user;
+    const { gstinId, period, toleranceRupees } = req.body || {};
+    const gstIdNum = Number(gstinId);
+    if (!Number.isFinite(gstIdNum) || gstIdNum <= 0 || !period) {
+      res.status(400).json({ error: 'Valid GSTIN and return period are required.' });
+      return;
+    }
+    const tolNum = Number(toleranceRupees ?? 1);
+    const tolPaise = Number.isFinite(tolNum) ? Math.max(0, Math.round(tolNum * 100)) : 100;
+    try {
+      const reconCounts = runGstr2bReconciliation(gstIdNum, String(period), tolPaise, u.userId, u.username);
+      const db = getDb();
+      const otherPeriodsWithPurchases = db
+        .prepare(
+          `SELECT return_period, COUNT(*) as count
+           FROM purchase_invoices
+           WHERE gst_registration_id = ? AND return_period != ?
+           GROUP BY return_period ORDER BY return_period DESC`
+        )
+        .all(gstIdNum, String(period));
+      res.json({
+        ...(reconCounts.purchaseVerification || { total: 0, verifiedCount: 0, exceptionCount: 0, rcmCount: 0, blocked175Count: 0, rule37RiskCount: 0 }),
+        gstr2bReconciliation: reconCounts,
+        otherPeriodsWithPurchases,
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err.message });
+    }
   });
 
   app.get('/api/einvoices', requireAuth, (req, res) => {
@@ -2497,25 +2672,134 @@ async function startServer() {
     const gstinId = Number(req.query.gstinId);
     const period = String(req.query.period || '102026');
     if (!Number.isFinite(gstinId) || gstinId <= 0) {
-      res.json({ records: [], missingIn2B: [] });
+      res.json({
+        records: [],
+        purchaseSide: [],
+        missingIn2B: [],
+        summary: null,
+        otherPeriodsWith2B: [],
+        otherPeriodsWithPurchases: [],
+      });
       return;
     }
     const records = db
       .prepare(
-        `SELECT g.*, p.invoice_number as book_invoice_number, p.source_taxable_paise as book_taxable_paise
+        `SELECT g.*,
+                p.invoice_number as book_invoice_number,
+                p.invoice_date as book_invoice_date,
+                p.supplier_gstin as book_supplier_gstin,
+                p.supplier_name as book_supplier_name,
+                p.source_taxable_paise as book_taxable_paise,
+                p.source_igst_paise as book_igst_paise,
+                p.source_cgst_paise as book_cgst_paise,
+                p.source_sgst_paise as book_sgst_paise,
+                p.source_cess_paise as book_cess_paise,
+                p.expense_category as book_expense_category,
+                p.verification_status as book_verification_status,
+                p.itc_eligibility_status as book_itc_eligibility_status
          FROM gstr2b_records g
          LEFT JOIN purchase_invoices p ON p.id = g.matched_purchase_id
-         WHERE g.gst_registration_id = ? AND g.return_period = ? ORDER BY g.supplier_gstin, g.invoice_date`
+         WHERE g.gst_registration_id = ? AND g.return_period = ?
+         ORDER BY g.supplier_gstin, g.invoice_date, g.invoice_number`
+      )
+      .all(gstinId, period) as any[];
+
+    const purchaseSide = db
+      .prepare(
+        `SELECT p.*,
+                g.invoice_number as portal_invoice_number,
+                g.invoice_date as portal_invoice_date,
+                g.taxable_paise as portal_taxable_paise,
+                g.igst_paise as portal_igst_paise,
+                g.cgst_paise as portal_cgst_paise,
+                g.sgst_paise as portal_sgst_paise,
+                g.cess_paise as portal_cess_paise,
+                g.match_status as portal_match_status,
+                g.problem_category as portal_problem_category,
+                g.problem_summary as portal_problem_summary
+         FROM purchase_invoices p
+         LEFT JOIN gstr2b_records g ON g.id = p.matched_gstr2b_id
+         WHERE p.gst_registration_id = ? AND p.return_period = ?
+         ORDER BY p.supplier_gstin, p.invoice_date, p.invoice_number`
+      )
+      .all(gstinId, period) as any[];
+
+    const missingIn2B = purchaseSide.filter((p) => !p.is_rcm_applicable && !p.matched_gstr2b_id);
+
+    const matchedStatuses = new Set([
+      'Fully Matched',
+      'Matched (Within Tolerance)',
+      'Partially Matched (Normalized Inv)',
+      'Matched via Value & Date (Verify Inv No)',
+      'Manually Approved Match',
+    ]);
+    const isMatchedRec = (r: any) => matchedStatuses.has(r.match_status || '');
+
+    const summary = {
+      portalCount: records.length,
+      portalTaxablePaise: records.reduce((a, r) => a + Number(r.taxable_paise || 0), 0),
+      portalTaxPaise: records.reduce(
+        (a, r) => a + Number(r.igst_paise || 0) + Number(r.cgst_paise || 0) + Number(r.sgst_paise || 0) + Number(r.cess_paise || 0),
+        0
+      ),
+      booksCount: purchaseSide.length,
+      booksTaxablePaise: purchaseSide.reduce((a, p) => a + Number(p.source_taxable_paise || 0), 0),
+      booksTaxPaise: purchaseSide.reduce(
+        (a, p) =>
+          a +
+          Number(p.source_igst_paise || 0) +
+          Number(p.source_cgst_paise || 0) +
+          Number(p.source_sgst_paise || 0) +
+          Number(p.source_cess_paise || 0),
+        0
+      ),
+      matchedCount: records.filter(isMatchedRec).length,
+      discrepancyCount: records.filter(
+        (r) => !isMatchedRec(r) && !['Probable Match (Review Required)', 'Missing in Purchase Register', 'Pending'].includes(r.match_status || '')
+      ).length,
+      probableCount: records.filter((r) => r.match_status === 'Probable Match (Review Required)').length,
+      missingInBooksCount: records.filter((r) => r.match_status === 'Missing in Purchase Register').length,
+      missingInBooksTaxPaise: records
+        .filter((r) => r.match_status === 'Missing in Purchase Register')
+        .reduce((a, r) => a + Number(r.igst_paise || 0) + Number(r.cgst_paise || 0) + Number(r.sgst_paise || 0) + Number(r.cess_paise || 0), 0),
+      missingIn2BCount: missingIn2B.length,
+      missingIn2BTaxPaise: missingIn2B.reduce(
+        (a, p) =>
+          a +
+          Number(p.source_igst_paise || 0) +
+          Number(p.source_cgst_paise || 0) +
+          Number(p.source_sgst_paise || 0) +
+          Number(p.source_cess_paise || 0),
+        0
+      ),
+      rcmPurchaseCount: purchaseSide.filter((p) => p.is_rcm_applicable === 1).length,
+    };
+
+    const otherPeriodsWith2B = db
+      .prepare(
+        `SELECT return_period, COUNT(*) as count
+         FROM gstr2b_records
+         WHERE gst_registration_id = ? AND return_period != ?
+         GROUP BY return_period ORDER BY return_period DESC`
       )
       .all(gstinId, period);
-    const missingIn2B = db
+    const otherPeriodsWithPurchases = db
       .prepare(
-        `SELECT p.* FROM purchase_invoices p
-         WHERE p.gst_registration_id = ? AND p.return_period = ? AND p.is_rcm_applicable = 0
-         AND p.id NOT IN (SELECT matched_purchase_id FROM gstr2b_records WHERE matched_purchase_id IS NOT NULL AND gst_registration_id = ? AND return_period = ?)`
+        `SELECT return_period, COUNT(*) as count
+         FROM purchase_invoices
+         WHERE gst_registration_id = ? AND return_period != ?
+         GROUP BY return_period ORDER BY return_period DESC`
       )
-      .all(gstinId, period, gstinId, period);
-    res.json({ records, missingIn2B });
+      .all(gstinId, period);
+
+    res.json({
+      records,
+      purchaseSide,
+      missingIn2B,
+      summary,
+      otherPeriodsWith2B,
+      otherPeriodsWithPurchases,
+    });
   });
 
   app.post('/api/gstr2b/reconcile', requireAuth, requirePerm('can_prepare'), (req, res) => {
@@ -2544,22 +2828,147 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid GSTR-2B record ID.' });
       return;
     }
-    const existing = db.prepare('SELECT id FROM gstr2b_records WHERE id = ?').get(id);
+    const existing = db.prepare('SELECT * FROM gstr2b_records WHERE id = ?').get(id) as any;
     if (!existing) {
       res.status(404).json({ error: 'GSTR-2B record not found.' });
       return;
     }
-    const { action } = req.body || {}; // 'approve_match' or 'reject'
-    if (!['approve_match', 'reject'].includes(String(action))) {
-      res.status(400).json({ error: 'Action must be approve_match or reject.' });
+    const { action, purchaseId } = req.body || {};
+    if (!['approve_match', 'reject', 'ims_pending'].includes(String(action))) {
+      res.status(400).json({ error: 'Action must be approve_match, reject, or ims_pending.' });
       return;
     }
-    if (action === 'approve_match') {
-      db.prepare("UPDATE gstr2b_records SET match_status = 'Manually Approved Match', match_stage = 'Stage 6: Manual Review' WHERE id = ?").run(id);
-    } else {
-      db.prepare("UPDATE gstr2b_records SET match_status = 'Pending Supplier Correction', match_stage = 'Stage 6: Manual Review' WHERE id = ?").run(id);
-    }
-    logAuditEvent(u.userId, u.username, 'MANUAL_2B_MATCH', 'gstr2b_records', id, null, { action });
+
+    const linkedPurchaseId = purchaseId ? Number(purchaseId) : existing.matched_purchase_id || null;
+    const tx = db.transaction(() => {
+      if (action === 'approve_match') {
+        if (linkedPurchaseId) {
+          const purch = db.prepare('SELECT * FROM purchase_invoices WHERE id = ? AND gst_registration_id = ?').get(linkedPurchaseId, existing.gst_registration_id) as any;
+          if (!purch) throw new Error('Selected Purchase Register invoice does not belong to this GSTIN.');
+
+          const tDiff = Number(purch.source_taxable_paise || 0) - Number(existing.taxable_paise || 0);
+          const igDiff = Number(purch.source_igst_paise || 0) - Number(existing.igst_paise || 0);
+          const cgDiff = Number(purch.source_cgst_paise || 0) - Number(existing.cgst_paise || 0);
+          const sgDiff = Number(purch.source_sgst_paise || 0) - Number(existing.sgst_paise || 0);
+          const pTax = Number(purch.source_igst_paise || 0) + Number(purch.source_cgst_paise || 0) + Number(purch.source_sgst_paise || 0) + Number(purch.source_cess_paise || 0);
+          const gTax = Number(existing.igst_paise || 0) + Number(existing.cgst_paise || 0) + Number(existing.sgst_paise || 0) + Number(existing.cess_paise || 0);
+          const xDiff = pTax - gTax;
+
+          // Clear any old links for that purchase invoice first
+          db.prepare('UPDATE gstr2b_records SET matched_purchase_id = NULL WHERE matched_purchase_id = ? AND id != ?').run(linkedPurchaseId, id);
+          db.prepare('UPDATE purchase_invoices SET matched_gstr2b_id = NULL WHERE matched_gstr2b_id = ? AND id != ?').run(id, linkedPurchaseId);
+
+          db.prepare(
+            `UPDATE gstr2b_records
+             SET matched_purchase_id = ?, match_status = 'Manually Approved Match', match_stage = 'Stage 6: Manual Review',
+                 taxable_diff_paise = ?, tax_diff_paise = ?, igst_diff_paise = ?, cgst_diff_paise = ?, sgst_diff_paise = ?,
+                 problem_category = 'Manual Reviewer Approved',
+                 problem_summary = ?
+             WHERE id = ?`
+          ).run(
+            linkedPurchaseId,
+            tDiff,
+            xDiff,
+            igDiff,
+            cgDiff,
+            sgDiff,
+            `Manually linked & approved by ${u.username} against Book Invoice "${purch.invoice_number}"`,
+            id
+          );
+
+          db.prepare(
+            `UPDATE purchase_invoices
+             SET matched_gstr2b_id = ?, gstr2b_match_status = 'Manually Approved Match',
+                 gstr2b_diff_reason = ?,
+                 itc_eligibility_status = CASE WHEN sec17_5_blocked_flag = 1 THEN 'Blocked Sec 17(5)' ELSE 'Eligible' END
+             WHERE id = ?`
+          ).run(id, `Manually matched by ${u.username} to GSTR-2B "${existing.invoice_number}"`, linkedPurchaseId);
+
+          db.prepare(
+            `UPDATE itc_register
+             SET gstr2b_record_id = ?,
+                 eligibility_status = CASE WHEN eligibility_status IN ('Blocked Sec 17(5)', 'Reversed') THEN eligibility_status ELSE 'Eligible' END
+             WHERE gst_registration_id = ? AND purchase_invoice_id = ?`
+          ).run(id, existing.gst_registration_id, linkedPurchaseId);
+        } else {
+          db.prepare(
+            `UPDATE gstr2b_records
+             SET match_status = 'Manually Approved Match', match_stage = 'Stage 6: Manual Review',
+                 problem_category = 'Manual Reviewer Approved',
+                 problem_summary = COALESCE(problem_summary, 'Approved by reviewer')
+             WHERE id = ?`
+          ).run(id);
+        }
+
+        db.prepare(
+          `UPDATE ims_actions
+           SET recommended_action = 'Accept', actual_portal_action = 'Accept (Manually Approved)', updated_by = ?
+           WHERE gstr2b_record_id = ?`
+        ).run(u.userId, id);
+        db.prepare(
+          `UPDATE audit_exceptions
+           SET status = 'Approved explanation', resolution_notes = ?
+           WHERE gst_registration_id = ? AND return_period = ? AND audit_category = 'GSTR-2B Reconciliation' AND invoice_number = ? AND status = 'Open'`
+        ).run(`Manually approved by ${u.username}`, existing.gst_registration_id, existing.return_period, existing.invoice_number);
+      } else {
+        const nextStatus = action === 'ims_pending' ? 'IMS Pending Action' : 'Pending Supplier Correction';
+        const nextRec = action === 'ims_pending' ? 'Pending' : 'Reject';
+        const summaryMsg =
+          action === 'ims_pending'
+            ? `Kept Pending in IMS by ${u.username} awaiting clarification/correction`
+            : `Flagged for supplier correction / rejected by ${u.username}`;
+
+        db.prepare(
+          `UPDATE gstr2b_records
+           SET match_status = ?, match_stage = 'Stage 6: Manual Review',
+               problem_category = ?, problem_summary = ?
+           WHERE id = ?`
+        ).run(nextStatus, nextStatus, summaryMsg, id);
+
+        if (linkedPurchaseId) {
+          db.prepare(
+            `UPDATE purchase_invoices
+             SET gstr2b_match_status = ?, gstr2b_diff_reason = ?,
+                 itc_eligibility_status = CASE WHEN sec17_5_blocked_flag = 1 THEN 'Blocked Sec 17(5)' ELSE 'Pending Verification' END
+             WHERE id = ?`
+          ).run(nextStatus, summaryMsg, linkedPurchaseId);
+          db.prepare(
+            `UPDATE itc_register
+             SET eligibility_status = CASE WHEN eligibility_status IN ('Blocked Sec 17(5)', 'Reversed') THEN eligibility_status ELSE 'Pending Verification' END
+             WHERE gst_registration_id = ? AND purchase_invoice_id = ?`
+          ).run(existing.gst_registration_id, linkedPurchaseId);
+        }
+
+        const gTax = Number(existing.igst_paise || 0) + Number(existing.cgst_paise || 0) + Number(existing.sgst_paise || 0) + Number(existing.cess_paise || 0);
+        const existingIms = db.prepare('SELECT id FROM ims_actions WHERE gstr2b_record_id = ?').get(id);
+        if (existingIms) {
+          db.prepare(
+            `UPDATE ims_actions SET recommended_action = ?, actual_portal_action = ?, reason = ?, updated_by = ? WHERE gstr2b_record_id = ?`
+          ).run(nextRec, `${nextRec} (2B Review)`, summaryMsg, u.userId, id);
+        } else {
+          db.prepare(
+            `INSERT INTO ims_actions (gst_registration_id, gstr2b_record_id, return_period, supplier_gstin, supplier_name, invoice_number, invoice_date, total_tax_paise, recommended_action, actual_portal_action, reason, updated_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            existing.gst_registration_id,
+            id,
+            existing.return_period,
+            existing.supplier_gstin,
+            existing.supplier_name,
+            existing.invoice_number,
+            existing.invoice_date,
+            gTax,
+            nextRec,
+            `${nextRec} (2B Review)`,
+            summaryMsg,
+            u.userId
+          );
+        }
+      }
+    });
+    tx();
+
+    logAuditEvent(u.userId, u.username, 'MANUAL_2B_MATCH', 'gstr2b_records', id, null, { action, purchaseId: linkedPurchaseId });
     res.json({ ok: true });
   });
 

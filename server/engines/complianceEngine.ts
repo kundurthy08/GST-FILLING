@@ -323,126 +323,899 @@ export function runSalesVerification(gstRegId: number, returnPeriod: string, act
   return tx();
 }
 
+function getPeriodEndIsoDate(returnPeriod: string): string {
+  if (!/^\d{6}$/.test(returnPeriod)) return new Date().toISOString().slice(0, 10);
+  const mm = parseInt(returnPeriod.slice(0, 2), 10);
+  const yyyy = parseInt(returnPeriod.slice(2), 10);
+  const d = new Date(Date.UTC(yyyy, mm, 0));
+  return d.toISOString().slice(0, 10);
+}
+
+function boundedEditDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > 3) return 99;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const tmp = dp[j];
+      if (a[i - 1] === b[j - 1]) {
+        dp[j] = prev;
+      } else {
+        dp[j] = 1 + Math.min(prev, dp[j], dp[j - 1]);
+      }
+      prev = tmp;
+    }
+  }
+  return dp[b.length];
+}
+
+export function runPurchaseVerification(gstRegId: number, returnPeriod: string, actorUserId = 1, actorUsername = 'system') {
+  const db = getDb();
+  const reg = db.prepare('SELECT * FROM gst_registrations WHERE id = ?').get(gstRegId) as any;
+  if (!reg) throw new Error('GSTIN registration not found');
+
+  const purchases = db
+    .prepare('SELECT * FROM purchase_invoices WHERE gst_registration_id = ? AND return_period = ? ORDER BY invoice_date, id')
+    .all(gstRegId, returnPeriod) as any[];
+
+  const priorInvoices = db
+    .prepare(
+      `SELECT supplier_gstin, normalized_invoice_number, document_type, return_period
+       FROM purchase_invoices
+       WHERE gst_registration_id = ? AND return_period != ?`
+    )
+    .all(gstRegId, returnPeriod) as any[];
+
+  const priorDupMap = new Map<string, string>();
+  for (const pr of priorInvoices) {
+    if (!pr.supplier_gstin) continue;
+    const key = `${String(pr.supplier_gstin).toUpperCase()}|${pr.normalized_invoice_number}|${pr.document_type || 'INV'}`;
+    if (!priorDupMap.has(key)) priorDupMap.set(key, pr.return_period);
+  }
+
+  const periodEndIso = getPeriodEndIsoDate(returnPeriod);
+  const periodEndMs = Date.parse(`${periodEndIso}T00:00:00Z`);
+  const regGstinUpper = String(reg.gstin).toUpperCase();
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `DELETE FROM audit_exceptions
+       WHERE gst_registration_id = ? AND return_period = ?
+         AND audit_category IN ('Purchase Register Verification', 'Purchase GSTIN Check', 'Sec 17(5) Blocked ITC', 'Duplicate Purchase Claim', 'Purchase Tax Head / POS')
+         AND status = 'Open'`
+    ).run(gstRegId, returnPeriod);
+
+    let verifiedCount = 0;
+    let exceptionCount = 0;
+    let rcmCount = 0;
+    let blocked175Count = 0;
+    let rule37RiskCount = 0;
+    const seenCurrentKeys = new Set<string>();
+
+    for (const p of purchases) {
+      const issues: string[] = [];
+      let gstinValidFlag = 1;
+      let wrongGstinFlag = 0;
+      let posMismatchFlag = 0;
+      let duplicateFlag = 0;
+      let sec175BlockedFlag = 0;
+
+      const suppGstin = p.supplier_gstin ? String(p.supplier_gstin).trim().toUpperCase() : '';
+      const srcIgst = Number(p.source_igst_paise || 0);
+      const srcCgst = Number(p.source_cgst_paise || 0);
+      const srcSgst = Number(p.source_sgst_paise || 0);
+      const srcCess = Number(p.source_cess_paise || 0);
+      const srcTaxable = Number(p.source_taxable_paise || 0);
+      const srcTax = srcIgst + srcCgst + srcSgst + srcCess;
+      const srcTotal = Number(p.source_total_paise || 0);
+      const expectedTotal = srcTaxable + srcTax;
+      const docType = String(p.document_type || 'INV').toUpperCase();
+      const expCat = String(p.expense_category || 'Raw Material');
+      const hintText = `${expCat} ${p.supplier_name || ''}`.toLowerCase();
+
+      // 1. Supplier GSTIN check
+      if (suppGstin) {
+        const check = validateGstin(suppGstin);
+        if (!check.valid) {
+          gstinValidFlag = 0;
+          wrongGstinFlag = 1;
+          const msg = `Invalid Supplier GSTIN (${suppGstin}): ${check.reason || 'Checksum/Format failure'}`;
+          issues.push(msg);
+          db.prepare(
+            `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, worksheet_name, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+             VALUES (?, ?, ?, ?, 'Purchase GSTIN Check', 'Critical', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'Correct supplier GSTIN in Purchase Register or mark supplier Unregistered/RCM', 'Open')`
+          ).run(
+            `EXC-PUR-GSTIN-${gstRegId}-${p.id}`,
+            gstRegId,
+            p.financial_year,
+            returnPeriod,
+            p.invoice_number,
+            p.invoice_date,
+            p.supplier_name,
+            p.source_filename,
+            p.worksheet_name,
+            p.source_row_number,
+            srcTax,
+            srcTax,
+            msg
+          );
+        } else if (suppGstin === regGstinUpper && srcTax > 0) {
+          wrongGstinFlag = 1;
+          const msg = `Self-GSTIN (${suppGstin}) entered as supplier with GST ${formatINR(srcTax)} — verify if ISD or wrong supplier GSTIN`;
+          issues.push(msg);
+        }
+      } else if (!p.is_rcm_applicable && srcTax > 0) {
+        gstinValidFlag = 0;
+        wrongGstinFlag = 1;
+        const msg = 'Supplier GSTIN missing on invoice claiming GST ITC (Sec 16(2)(a) requires valid tax invoice with supplier GSTIN)';
+        issues.push(msg);
+        db.prepare(
+          `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, worksheet_name, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+           VALUES (?, ?, ?, ?, 'Purchase GSTIN Check', 'Critical', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Add valid 15-digit Supplier GSTIN or disallow ITC', 'Open')`
+        ).run(
+          `EXC-PUR-NOGSTIN-${gstRegId}-${p.id}`,
+          gstRegId,
+          p.financial_year,
+          returnPeriod,
+          p.invoice_number,
+          p.invoice_date,
+          p.supplier_name,
+          p.source_filename,
+          p.worksheet_name,
+          p.source_row_number,
+          srcTax,
+          srcTax,
+          msg
+        );
+      }
+
+      // 2. Tax Head (IGST vs CGST+SGST) & Place of Supply validation
+      const suppState = suppGstin.length >= 2 ? suppGstin.slice(0, 2) : null;
+      const posCode = p.place_of_supply ? String(p.place_of_supply).trim().slice(0, 2).padStart(2, '0') : null;
+      if (posCode && posCode !== reg.state_code && srcTax > 0) {
+        posMismatchFlag = 1;
+        issues.push(`Place of Supply (${posCode}) differs from recipient GSTIN state (${reg.state_code}) — ITC ineligible u/s 16(2) if consumed out-of-state`);
+      }
+      if (srcIgst > 100 && srcCgst + srcSgst > 100) {
+        posMismatchFlag = 1;
+        issues.push('Both IGST and CGST+SGST charged on same purchase invoice');
+      } else if (Math.abs(srcCgst - srcSgst) > 100) {
+        posMismatchFlag = 1;
+        issues.push(`CGST (${formatINR(srcCgst)}) and SGST (${formatINR(srcSgst)}) are unequal`);
+      } else if (suppState && gstinValidFlag === 1 && !p.is_rcm_applicable && srcTax > 100) {
+        const expectedInter = suppState !== reg.state_code;
+        if (expectedInter && srcCgst + srcSgst > 100) {
+          posMismatchFlag = 1;
+          issues.push(`Inter-state supplier (${suppState} → ${reg.state_code}) wrongly billed CGST+SGST instead of IGST`);
+        } else if (!expectedInter && srcIgst > 100 && !hintText.includes('sez')) {
+          posMismatchFlag = 1;
+          issues.push(`Intra-state supplier (${suppState} = ${reg.state_code}) billed IGST instead of CGST+SGST`);
+        }
+      }
+      if (posMismatchFlag) {
+        db.prepare(
+          `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, worksheet_name, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+           VALUES (?, ?, ?, ?, 'Purchase Tax Head / POS', 'High', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'Obtain revised invoice or keep ITC in Pending Verification until tax head/POS corrected', 'Open')`
+        ).run(
+          `EXC-PUR-POS-${gstRegId}-${p.id}`,
+          gstRegId,
+          p.financial_year,
+          returnPeriod,
+          p.invoice_number,
+          p.invoice_date,
+          p.supplier_name,
+          p.source_filename,
+          p.worksheet_name,
+          p.source_row_number,
+          srcTax,
+          srcTax,
+          issues[issues.length - 1]
+        );
+      }
+
+      // 3. Arithmetic & Rate Sanity Check
+      let taxDiff = 0;
+      if (srcTotal > 0 && Math.abs(srcTotal - expectedTotal) > 100) {
+        taxDiff = srcTotal - expectedTotal;
+        issues.push(`Invoice Total (${formatINR(srcTotal)}) ≠ Taxable + Tax (${formatINR(expectedTotal)})`);
+      }
+      if (srcTaxable > 0 && srcTax > 0) {
+        const effRatePct = (srcTax * 100) / srcTaxable;
+        if (effRatePct > 40.5) {
+          issues.push(`Effective GST rate (${effRatePct.toFixed(1)}%) exceeds statutory ceiling`);
+        }
+      }
+
+      // 4. Duplicate Invoice Claim Prevention
+      if (suppGstin) {
+        const dupKey = `${suppGstin}|${p.normalized_invoice_number}|${docType}`;
+        const priorPeriod = priorDupMap.get(dupKey);
+        if (priorPeriod || seenCurrentKeys.has(dupKey)) {
+          duplicateFlag = 1;
+          const dupMsg = priorPeriod
+            ? `Duplicate supplier invoice ${p.invoice_number} already claimed in period ${priorPeriod}`
+            : `Duplicate supplier invoice ${p.invoice_number} appears multiple times in ${returnPeriod}`;
+          issues.push(dupMsg);
+          db.prepare(
+            `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, worksheet_name, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+             VALUES (?, ?, ?, ?, 'Duplicate Purchase Claim', 'Critical', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Remove duplicate entry to prevent double ITC availment', 'Open')`
+          ).run(
+            `EXC-PUR-DUP-${gstRegId}-${p.id}`,
+            gstRegId,
+            p.financial_year,
+            returnPeriod,
+            p.invoice_number,
+            p.invoice_date,
+            p.supplier_name,
+            p.source_filename,
+            p.worksheet_name,
+            p.source_row_number,
+            srcTax,
+            srcTax,
+            dupMsg
+          );
+        }
+        seenCurrentKeys.add(dupKey);
+      }
+
+      // 5. Reverse Charge Mechanism (Sec 9(3)/9(4)) Detection & Sync
+      const looksLikeRcm = /\b(gta|goods transport|freight|transporter|advocate|legal|arbitration|security service|sponsorship|rent-a-cab|import of service|director sitting|rcm)\b/i.test(
+        hintText
+      );
+      if (p.is_rcm_applicable === 1) {
+        rcmCount++;
+        const existingRcm = db.prepare('SELECT id FROM rcm_register WHERE purchase_invoice_id = ?').get(p.id) as any;
+        const rcmRateBps = srcTaxable > 0 && srcTax > 0 ? Math.round((srcTax * 10000) / srcTaxable) : 500;
+        const calcLiabIgst = srcIgst > 0 ? srcIgst : suppState && suppState !== reg.state_code ? Math.round((srcTaxable * rcmRateBps) / 10000) : 0;
+        const calcLiabCgst = srcCgst > 0 ? srcCgst : calcLiabIgst === 0 ? Math.round((srcTaxable * rcmRateBps) / 20000) : 0;
+        const calcLiabSgst = srcSgst > 0 ? srcSgst : calcLiabCgst;
+        if (!existingRcm) {
+          db.prepare(
+            `INSERT INTO rcm_register (gst_registration_id, purchase_invoice_id, return_period, supplier_name, supplier_gstin, supplier_category, supply_nature, rcm_rule_citation, taxable_paise, gst_rate_bps, igst_liability_paise, cgst_liability_paise, sgst_liability_paise, verification_status)
+             VALUES (?, ?, ?, ?, ?, 'Notified RCM', ?, 'Sec 9(3) / Sec 9(4) CGST Act', ?, ?, ?, ?, ?, 'Verified')`
+          ).run(gstRegId, p.id, returnPeriod, p.supplier_name, suppGstin || null, expCat, srcTaxable, rcmRateBps, calcLiabIgst, calcLiabCgst, calcLiabSgst);
+        }
+      } else if (looksLikeRcm && srcTax === 0 && srcTaxable > 0) {
+        issues.push(`Potential RCM supply ("${expCat}") with ₹0 supplier tax — verify Sec 9(3) Reverse Charge applicability`);
+      }
+
+      // 6. Section 17(5) Blocked Credit Detection
+      const looksBlocked175 = /\b(motor vehicle|passenger vehicle|car |cab |food|beverage|catering|restaurant|outdoor catering|club membership|fitness|health service|beauty|life insurance|travel benefit|works contract|building construction|personal consumption|gift|free sample|17\(5\)|blocked)\b/i.test(
+        hintText
+      );
+      if (looksBlocked175 && !p.is_capital_goods) {
+        sec175BlockedFlag = 1;
+        blocked175Count++;
+        const blkMsg = `Blocked ITC u/s 17(5) (${expCat}) — ITC must be marked Ineligible / Reversed in GSTR-3B Table 4(B)(1)`;
+        issues.push(blkMsg);
+        db.prepare(
+          `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, worksheet_name, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+           VALUES (?, ?, ?, ?, 'Sec 17(5) Blocked ITC', 'High', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Confirm Blocked Sec 17(5) in ITC Verification so credit is excluded from GSTR-3B 4(C)', 'Open')`
+        ).run(
+          `EXC-PUR-175-${gstRegId}-${p.id}`,
+          gstRegId,
+          p.financial_year,
+          returnPeriod,
+          p.invoice_number,
+          p.invoice_date,
+          p.supplier_name,
+          p.source_filename,
+          p.worksheet_name,
+          p.source_row_number,
+          srcTax,
+          srcTax,
+          blkMsg
+        );
+      }
+
+      // 7. Rule 37 (180-Day Supplier Payment Age Check)
+      const invMs = Date.parse(`${p.invoice_date}T00:00:00Z`);
+      if (Number.isFinite(invMs) && Number.isFinite(periodEndMs)) {
+        const ageDays = Math.floor((periodEndMs - invMs) / 86400000);
+        if (ageDays > 180 && srcTax > 0) {
+          rule37RiskCount++;
+          issues.push(`Invoice age ${ageDays} days (>180 days) — confirm vendor payment u/s 16(2) / Rule 37 to avoid ITC reversal`);
+        }
+      }
+
+      const vStatus = issues.length > 0 ? 'Exception' : 'Verified';
+      const vNotes =
+        issues.length > 0
+          ? issues.join(' | ')
+          : 'All purchase checks passed (Valid GSTIN, Tax Head, Arithmetic, No Duplicate, Non-Blocked)';
+      if (vStatus === 'Exception') exceptionCount++;
+      else verifiedCount++;
+
+      // Determine ITC category & initial status (preserving manual Reversed/Reclaimed or matched 2B status)
+      const itcCat = p.is_rcm_applicable
+        ? 'RCM ITC'
+        : p.is_capital_goods
+          ? 'Capital Goods'
+          : /\b(service|audit|consult|rent|freight|gta|telecom|cloud|software|legal|security|repair|maintenance)\b/i.test(hintText)
+            ? 'Input Services'
+            : 'Inputs';
+
+      const cur2bStatus = String(p.gstr2b_match_status || '');
+      const is2bMatchedOk = [
+        'Fully Matched',
+        'Matched (Within Tolerance)',
+        'Partially Matched (Normalized Inv)',
+        'Matched via Value & Date (Verify Inv No)',
+        'Manually Approved Match',
+      ].includes(cur2bStatus);
+
+      let defaultItcStatus = 'Pending Verification';
+      if (sec175BlockedFlag) defaultItcStatus = 'Blocked Sec 17(5)';
+      else if (duplicateFlag || !gstinValidFlag) defaultItcStatus = 'Ineligible';
+      else if (p.is_rcm_applicable) defaultItcStatus = 'Eligible';
+      else if (is2bMatchedOk) defaultItcStatus = 'Eligible';
+      else if (cur2bStatus === 'Missing in GSTR-2B') defaultItcStatus = 'Pending Supplier Reporting';
+
+      const existingItc = db
+        .prepare('SELECT id, eligibility_status FROM itc_register WHERE gst_registration_id = ? AND purchase_invoice_id = ?')
+        .get(gstRegId, p.id) as { id: number; eligibility_status: string } | undefined;
+
+      const preserveManual = existingItc && ['Reversed', 'Reclaimed'].includes(existingItc.eligibility_status);
+      const effectiveItcStatus = preserveManual ? existingItc!.eligibility_status : defaultItcStatus;
+
+      db.prepare(
+        `UPDATE purchase_invoices
+         SET gstin_valid_flag = ?, wrong_gstin_flag = ?, pos_mismatch_flag = ?, duplicate_claim_flag = ?,
+             sec17_5_blocked_flag = ?, tax_diff_paise = ?, verification_status = ?, verification_notes = ?,
+             itc_eligibility_status = ?, verified_at = datetime('now')
+         WHERE id = ?`
+      ).run(
+        gstinValidFlag,
+        wrongGstinFlag,
+        posMismatchFlag,
+        duplicateFlag,
+        sec175BlockedFlag,
+        taxDiff,
+        vStatus,
+        vNotes,
+        effectiveItcStatus,
+        p.id
+      );
+
+      db.prepare(
+        `INSERT INTO itc_register (gst_registration_id, purchase_invoice_id, gstr2b_record_id, return_period, itc_category, eligibility_status, igst_paise, cgst_paise, sgst_paise, cess_paise, claim_period, legal_basis)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(gst_registration_id, purchase_invoice_id) DO UPDATE SET
+           itc_category = excluded.itc_category,
+           eligibility_status = CASE WHEN itc_register.eligibility_status IN ('Reversed', 'Reclaimed') THEN itc_register.eligibility_status ELSE excluded.eligibility_status END,
+           igst_paise = excluded.igst_paise,
+           cgst_paise = excluded.cgst_paise,
+           sgst_paise = excluded.sgst_paise,
+           cess_paise = excluded.cess_paise,
+           legal_basis = excluded.legal_basis`
+      ).run(
+        gstRegId,
+        p.id,
+        p.matched_gstr2b_id || null,
+        returnPeriod,
+        itcCat,
+        effectiveItcStatus,
+        srcIgst,
+        srcCgst,
+        srcSgst,
+        srcCess,
+        returnPeriod,
+        sec175BlockedFlag ? 'CGST Sec 17(5) Blocked Credit' : p.is_rcm_applicable ? 'CGST Sec 9(3) RCM ITC' : 'CGST Sec 16(2)(aa) & Rule 36(4)'
+      );
+    }
+
+    logAuditEvent(actorUserId, actorUsername, 'RUN_PURCHASE_VERIFICATION', 'purchase_invoices', `${gstRegId}:${returnPeriod}`, null, {
+      total: purchases.length,
+      verifiedCount,
+      exceptionCount,
+      rcmCount,
+      blocked175Count,
+      rule37RiskCount,
+    });
+
+    return { total: purchases.length, verifiedCount, exceptionCount, rcmCount, blocked175Count, rule37RiskCount };
+  });
+
+  return tx();
+}
+
+function analyze2bVsPurchaseDiscrepancy(p: any, g2b: any, tolerancePaise: number) {
+  const invNoExact = p.invoice_number.trim().toUpperCase() === g2b.invoice_number.trim().toUpperCase();
+  const invNoNorm = normalizeInvoiceNumber(p.invoice_number) === normalizeInvoiceNumber(g2b.invoice_number);
+  const dateMatch = p.invoice_date === g2b.invoice_date;
+  const taxableDiff = Number(p.source_taxable_paise || 0) - Number(g2b.taxable_paise || 0);
+  const igstDiff = Number(p.source_igst_paise || 0) - Number(g2b.igst_paise || 0);
+  const cgstDiff = Number(p.source_cgst_paise || 0) - Number(g2b.cgst_paise || 0);
+  const sgstDiff = Number(p.source_sgst_paise || 0) - Number(g2b.sgst_paise || 0);
+  const pTax = Number(p.source_igst_paise || 0) + Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0) + Number(p.source_cess_paise || 0);
+  const gTax = Number(g2b.igst_paise || 0) + Number(g2b.cgst_paise || 0) + Number(g2b.sgst_paise || 0) + Number(g2b.cess_paise || 0);
+  const taxDiff = pTax - gTax;
+
+  const pIntra = Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0);
+  const gIntra = Number(g2b.cgst_paise || 0) + Number(g2b.sgst_paise || 0);
+  const hasTaxHeadSwap =
+    (Number(p.source_igst_paise || 0) > tolerancePaise && Number(g2b.igst_paise || 0) <= tolerancePaise && gIntra > tolerancePaise) ||
+    (pIntra > tolerancePaise && gIntra <= tolerancePaise && Number(g2b.igst_paise || 0) > tolerancePaise);
+
+  const portalItcBlocked = String(g2b.itc_availability_portal || 'Yes').trim().toLowerCase().startsWith('n');
+
+  const problems: string[] = [];
+  if (!invNoExact && invNoNorm) {
+    problems.push(`Invoice No formatting differs (Books: "${p.invoice_number}" vs 2B: "${g2b.invoice_number}")`);
+  } else if (!invNoNorm) {
+    problems.push(`Invoice No mismatch (Books: "${p.invoice_number}" vs 2B: "${g2b.invoice_number}")`);
+  }
+  if (!dateMatch) {
+    problems.push(`Invoice Date differs (Books: ${p.invoice_date} vs 2B: ${g2b.invoice_date})`);
+  }
+  if (Math.abs(taxableDiff) > tolerancePaise) {
+    problems.push(
+      `Taxable Value ${taxableDiff > 0 ? 'higher in Books' : 'higher in 2B'} by ${formatINR(Math.abs(taxableDiff))} (Books ${formatINR(p.source_taxable_paise)} vs 2B ${formatINR(g2b.taxable_paise)})`
+    );
+  }
+  if (hasTaxHeadSwap) {
+    problems.push(
+      `Tax Head Swap: Books booked ${Number(p.source_igst_paise || 0) > 0 ? 'IGST' : 'CGST+SGST'}, whereas GSTR-2B reported ${Number(g2b.igst_paise || 0) > 0 ? 'IGST' : 'CGST+SGST'}`
+    );
+  } else if (Math.abs(taxDiff) > tolerancePaise) {
+    problems.push(
+      `GST Amount ${taxDiff > 0 ? 'higher in Books' : 'higher in 2B'} by ${formatINR(Math.abs(taxDiff))} (Books ${formatINR(pTax)} vs 2B ${formatINR(gTax)})`
+    );
+  } else if (Math.abs(igstDiff) > tolerancePaise || Math.abs(cgstDiff) > tolerancePaise || Math.abs(sgstDiff) > tolerancePaise) {
+    problems.push('Head-wise IGST/CGST/SGST variance within total tax');
+  }
+  if (portalItcBlocked) {
+    problems.push(`GSTR-2B marks ITC Available = No${g2b.portal_reason ? ` (${g2b.portal_reason})` : ''}`);
+  }
+
+  let matchStatus = 'Fully Matched';
+  let problemCategory = 'Matched';
+  let itcEligible = true;
+
+  if (portalItcBlocked) {
+    matchStatus = 'Portal ITC Ineligible (2B = No)';
+    problemCategory = 'Portal Ineligible';
+    itcEligible = false;
+  } else if (hasTaxHeadSwap) {
+    matchStatus = 'Tax Head Mismatch (IGST vs CGST+SGST)';
+    problemCategory = 'Tax Head Mismatch';
+    itcEligible = false;
+  } else if (Math.abs(taxableDiff) > tolerancePaise && Math.abs(taxDiff) > tolerancePaise) {
+    matchStatus = 'Taxable & GST Value Mismatch';
+    problemCategory = 'Taxable & GST Variance';
+    itcEligible = false;
+  } else if (Math.abs(taxableDiff) > tolerancePaise) {
+    matchStatus = 'Taxable Value Mismatch';
+    problemCategory = 'Taxable Value Variance';
+    itcEligible = false;
+  } else if (Math.abs(taxDiff) > tolerancePaise) {
+    matchStatus = 'GST Amount Mismatch';
+    problemCategory = 'GST Amount Variance';
+    itcEligible = false;
+  } else if (!dateMatch) {
+    matchStatus = 'Invoice Date Mismatch';
+    problemCategory = 'Invoice Date Variance';
+    itcEligible = false;
+  } else if (!invNoExact) {
+    matchStatus = 'Partially Matched (Normalized Inv)';
+    problemCategory = 'Invoice Format Variance';
+    itcEligible = true;
+  } else if (Math.abs(taxableDiff) > 0 || Math.abs(taxDiff) > 0) {
+    matchStatus = 'Matched (Within Tolerance)';
+    problemCategory = 'Rounding Tolerance';
+    itcEligible = true;
+  }
+
+  return {
+    matchStatus,
+    problemCategory,
+    problemSummary: problems.length > 0 ? problems.join(' | ') : 'Exact match across Supplier GSTIN, Invoice No, Date, Taxable & Tax Heads',
+    taxableDiff,
+    taxDiff,
+    igstDiff,
+    cgstDiff,
+    sgstDiff,
+    itcEligible,
+    hasTaxHeadSwap,
+    pTax,
+    gTax,
+  };
+}
+
 export function runGstr2bReconciliation(gstRegId: number, returnPeriod: string, tolerancePaise = 100, actorUserId = 1, actorUsername = 'system') {
+  // Always ensure purchase register checks & ITC register entries exist before bidirectional matching
+  const purchaseVerification = runPurchaseVerification(gstRegId, returnPeriod, actorUserId, actorUsername);
+
   const db = getDb();
   const purchases = db
-    .prepare('SELECT * FROM purchase_invoices WHERE gst_registration_id = ? AND return_period = ?')
+    .prepare('SELECT * FROM purchase_invoices WHERE gst_registration_id = ? AND return_period = ? ORDER BY invoice_date, id')
     .all(gstRegId, returnPeriod) as any[];
   const portalRows = db
-    .prepare('SELECT * FROM gstr2b_records WHERE gst_registration_id = ? AND return_period = ?')
+    .prepare('SELECT * FROM gstr2b_records WHERE gst_registration_id = ? AND return_period = ? ORDER BY invoice_date, id')
     .all(gstRegId, returnPeriod) as any[];
 
   const tx = db.transaction(() => {
-    // Reset prior non-manual matches
+    // Reset prior non-manual matches on BOTH sides (GSTR-2B & Purchase Register)
     db.prepare(
-      `UPDATE gstr2b_records SET match_stage = NULL, match_status = 'Pending Reconciliation', matched_purchase_id = NULL, taxable_diff_paise = 0, tax_diff_paise = 0
+      `UPDATE gstr2b_records
+       SET match_stage = NULL, match_status = 'Pending Reconciliation', matched_purchase_id = NULL,
+           taxable_diff_paise = 0, tax_diff_paise = 0, igst_diff_paise = 0, cgst_diff_paise = 0, sgst_diff_paise = 0,
+           problem_category = NULL, problem_summary = NULL
        WHERE gst_registration_id = ? AND return_period = ? AND match_status != 'Manually Approved Match'`
     ).run(gstRegId, returnPeriod);
 
+    db.prepare(
+      `UPDATE purchase_invoices
+       SET matched_gstr2b_id = NULL, gstr2b_match_status = 'Pending 2B Check', gstr2b_diff_reason = NULL
+       WHERE gst_registration_id = ? AND return_period = ?`
+    ).run(gstRegId, returnPeriod);
+
+    // Clear stale auto-generated 2B audit exceptions & unapproved IMS actions
+    db.prepare(
+      `DELETE FROM audit_exceptions
+       WHERE gst_registration_id = ? AND return_period = ?
+         AND audit_category = 'GSTR-2B Reconciliation' AND status = 'Open'`
+    ).run(gstRegId, returnPeriod);
+
+    db.prepare(
+      `DELETE FROM ims_actions
+       WHERE gst_registration_id = ? AND return_period = ? AND reviewer_approval = 'Pending'`
+    ).run(gstRegId, returnPeriod);
+
     const matchedPurchaseIds = new Set<number>();
-    const counts = { exact: 0, normalized: 0, valueMismatch: 0, probable: 0, missingIn2B: 0, missingInBooks: 0 };
+    const matched2bIds = new Set<number>();
+    const counts = {
+      exact: 0,
+      normalized: 0,
+      tolerance: 0,
+      valueDateMatched: 0,
+      valueMismatch: 0,
+      taxHeadMismatch: 0,
+      dateMismatch: 0,
+      probable: 0,
+      missingIn2B: 0,
+      missingInBooks: 0,
+    };
 
-    // Stage 1: Exact match (Supplier GSTIN + Exact Invoice No + Date + Zero diff)
-    for (const p2b of portalRows) {
-      if (p2b.match_status === 'Manually Approved Match') {
-        if (p2b.matched_purchase_id) matchedPurchaseIds.add(p2b.matched_purchase_id);
-        continue;
-      }
+    const purchaseById = new Map<number, any>(purchases.map((p) => [p.id, p]));
+    const portalCountByGstin = new Map<string, number>();
+    for (const g of portalRows) {
+      const k = String(g.supplier_gstin || '').toUpperCase();
+      portalCountByGstin.set(k, (portalCountByGstin.get(k) || 0) + 1);
+    }
+    const purchaseCountByGstin = new Map<string, number>();
+    for (const p of purchases) {
+      const k = String(p.supplier_gstin || '').toUpperCase();
+      if (k) purchaseCountByGstin.set(k, (purchaseCountByGstin.get(k) || 0) + 1);
+    }
 
-      const exactPur = purchases.find(
-        (p) =>
-          !matchedPurchaseIds.has(p.id) &&
-          (p.supplier_gstin || '').toUpperCase() === p2b.supplier_gstin.toUpperCase() &&
-          p.invoice_number.trim().toUpperCase() === p2b.invoice_number.trim().toUpperCase() &&
-          p.invoice_date === p2b.invoice_date &&
-          Math.abs(p.source_taxable_paise - p2b.taxable_paise) === 0
-      );
+    const applyMatch = (p2b: any, pur: any, stage: string, forcedStatus?: string, forcedSummary?: string) => {
+      matchedPurchaseIds.add(pur.id);
+      matched2bIds.add(p2b.id);
+      const d = analyze2bVsPurchaseDiscrepancy(pur, p2b, tolerancePaise);
+      const status = forcedStatus || d.matchStatus;
+      const summary = forcedSummary || d.problemSummary;
+      const category = forcedStatus === 'Probable Match (Review Required)' ? 'Probable Match' : d.problemCategory;
 
-      if (exactPur) {
-        matchedPurchaseIds.add(exactPur.id);
-        const pTax = exactPur.source_igst_paise + exactPur.source_cgst_paise + exactPur.source_sgst_paise + exactPur.source_cess_paise;
-        const gTax = p2b.igst_paise + p2b.cgst_paise + p2b.sgst_paise + p2b.cess_paise;
-        const taxDiff = pTax - gTax;
-        const status = Math.abs(taxDiff) <= tolerancePaise ? 'Fully Matched' : 'GST Amount Mismatch';
-        if (status === 'Fully Matched') counts.exact++;
-        else counts.valueMismatch++;
+      db.prepare(
+        `UPDATE gstr2b_records
+         SET match_stage = ?, match_status = ?, matched_purchase_id = ?,
+             taxable_diff_paise = ?, tax_diff_paise = ?,
+             igst_diff_paise = ?, cgst_diff_paise = ?, sgst_diff_paise = ?,
+             problem_category = ?, problem_summary = ?
+         WHERE id = ?`
+      ).run(stage, status, pur.id, d.taxableDiff, d.taxDiff, d.igstDiff, d.cgstDiff, d.sgstDiff, category, summary, p2b.id);
+
+      db.prepare(
+        `UPDATE purchase_invoices
+         SET matched_gstr2b_id = ?, gstr2b_match_status = ?, gstr2b_diff_reason = ?
+         WHERE id = ?`
+      ).run(p2b.id, status, summary, pur.id);
+
+      const isEligStatus =
+        forcedStatus === 'Manually Approved Match' ||
+        (forcedStatus !== 'Probable Match (Review Required)' && d.itcEligible);
+
+      const nextItcStatus = pur.sec17_5_blocked_flag
+        ? 'Blocked Sec 17(5)'
+        : !pur.gstin_valid_flag || pur.duplicate_claim_flag
+          ? 'Ineligible'
+          : status === 'Portal ITC Ineligible (2B = No)'
+            ? 'Ineligible'
+            : isEligStatus
+              ? 'Eligible'
+              : 'Pending Verification';
+
+      db.prepare(
+        `UPDATE purchase_invoices SET itc_eligibility_status = ? WHERE id = ?`
+      ).run(nextItcStatus, pur.id);
+
+      db.prepare(
+        `UPDATE itc_register
+         SET gstr2b_record_id = ?,
+             eligibility_status = CASE WHEN eligibility_status IN ('Reversed', 'Reclaimed') THEN eligibility_status ELSE ? END
+         WHERE gst_registration_id = ? AND purchase_invoice_id = ?`
+      ).run(p2b.id, nextItcStatus, gstRegId, pur.id);
+
+      if (!isEligStatus && status !== 'Manually Approved Match') {
+        db.prepare(
+          `INSERT OR IGNORE INTO ims_actions (gst_registration_id, return_period, gstr2b_record_id, supplier_gstin, supplier_name, invoice_number, invoice_date, total_tax_paise, recommended_action, reason)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          gstRegId,
+          returnPeriod,
+          p2b.id,
+          p2b.supplier_gstin,
+          p2b.supplier_name,
+          p2b.invoice_number,
+          p2b.invoice_date,
+          d.gTax,
+          status === 'Portal ITC Ineligible (2B = No)' ? 'Reject' : 'Pending',
+          summary
+        );
 
         db.prepare(
-          `UPDATE gstr2b_records SET match_stage = 'Stage 1: Exact', match_status = ?, matched_purchase_id = ?, taxable_diff_paise = 0, tax_diff_paise = ? WHERE id = ?`
-        ).run(status, exactPur.id, taxDiff, p2b.id);
-        continue;
+          `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+           VALUES (?, ?, ?, ?, 'GSTR-2B Reconciliation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open')`
+        ).run(
+          `EXC-2B-DIFF-${gstRegId}-${p2b.id}`,
+          gstRegId,
+          pur.financial_year || getFinancialYearFromDate(p2b.invoice_date),
+          returnPeriod,
+          d.hasTaxHeadSwap || Math.abs(d.taxDiff) > tolerancePaise ? 'Critical' : 'High',
+          p2b.invoice_number,
+          p2b.invoice_date,
+          p2b.supplier_name,
+          p2b.source_filename,
+          p2b.source_row_number,
+          d.pTax,
+          d.gTax,
+          d.taxDiff,
+          `[${status}] ${summary}`,
+          'Verify supplier invoice copy, contact vendor for GSTR-1 amendment or mark IMS Pending/Reject'
+        );
       }
 
-      // Stage 2: Normalized invoice number match (punctuation/leading-zero differences)
+      return { status, category };
+    };
+
+    // Preserve Manually Approved Matches first
+    for (const p2b of portalRows) {
+      if (p2b.match_status === 'Manually Approved Match' && p2b.matched_purchase_id) {
+        const pur = purchaseById.get(p2b.matched_purchase_id);
+        if (pur && !matchedPurchaseIds.has(pur.id)) {
+          applyMatch(p2b, pur, p2b.match_stage || 'Stage 6: Manual Review', 'Manually Approved Match');
+          counts.exact++;
+        }
+      }
+    }
+
+    // Stage 1: Exact Match (Supplier GSTIN + Exact Invoice No + Exact Date + ₹0 diff)
+    for (const p2b of portalRows) {
+      if (matched2bIds.has(p2b.id)) continue;
+      const g2bGstin = String(p2b.supplier_gstin || '').trim().toUpperCase();
+      const g2bInv = p2b.invoice_number.trim().toUpperCase();
+      const exactPur = purchases.find((p) => {
+        if (matchedPurchaseIds.has(p.id)) return false;
+        if (String(p.supplier_gstin || '').trim().toUpperCase() !== g2bGstin) return false;
+        if (p.invoice_number.trim().toUpperCase() !== g2bInv) return false;
+        if (p.invoice_date !== p2b.invoice_date) return false;
+        const pTax = Number(p.source_igst_paise || 0) + Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0) + Number(p.source_cess_paise || 0);
+        const gTax = Number(p2b.igst_paise || 0) + Number(p2b.cgst_paise || 0) + Number(p2b.sgst_paise || 0) + Number(p2b.cess_paise || 0);
+        return (
+          Math.abs(Number(p.source_taxable_paise || 0) - Number(p2b.taxable_paise || 0)) === 0 &&
+          Math.abs(pTax - gTax) === 0 &&
+          Number(p.source_igst_paise || 0) === Number(p2b.igst_paise || 0)
+        );
+      });
+      if (exactPur) {
+        const res = applyMatch(p2b, exactPur, 'Stage 1: Exact');
+        if (res.status === 'Fully Matched') counts.exact++;
+        else counts.valueMismatch++;
+      }
+    }
+
+    // Stage 2: Exact or Normalized Invoice No Match (catches Inv Format, Taxable/Tax/Head/Date discrepancies)
+    for (const p2b of portalRows) {
+      if (matched2bIds.has(p2b.id)) continue;
+      const g2bGstin = String(p2b.supplier_gstin || '').trim().toUpperCase();
+      const g2bNorm = normalizeInvoiceNumber(p2b.invoice_number);
       const normPur = purchases.find(
         (p) =>
           !matchedPurchaseIds.has(p.id) &&
-          (p.supplier_gstin || '').toUpperCase() === p2b.supplier_gstin.toUpperCase() &&
-          normalizeInvoiceNumber(p.invoice_number) === normalizeInvoiceNumber(p2b.invoice_number)
+          String(p.supplier_gstin || '').trim().toUpperCase() === g2bGstin &&
+          normalizeInvoiceNumber(p.invoice_number) === g2bNorm
       );
-
       if (normPur) {
-        matchedPurchaseIds.add(normPur.id);
-        const taxableDiff = normPur.source_taxable_paise - p2b.taxable_paise;
-        const pTax = normPur.source_igst_paise + normPur.source_cgst_paise + normPur.source_sgst_paise + normPur.source_cess_paise;
-        const gTax = p2b.igst_paise + p2b.cgst_paise + p2b.sgst_paise + p2b.cess_paise;
-        const taxDiff = pTax - gTax;
-        const status =
-          Math.abs(taxableDiff) <= tolerancePaise && Math.abs(taxDiff) <= tolerancePaise
-            ? 'Partially Matched (Normalized Inv)'
-            : 'Taxable Value Mismatch';
-        if (status.includes('Mismatch')) counts.valueMismatch++;
-        else counts.normalized++;
-
-        db.prepare(
-          `UPDATE gstr2b_records SET match_stage = 'Stage 2: Normalized', match_status = ?, matched_purchase_id = ?, taxable_diff_paise = ?, tax_diff_paise = ? WHERE id = ?`
-        ).run(status, normPur.id, taxableDiff, taxDiff, p2b.id);
-        continue;
+        const res = applyMatch(p2b, normPur, 'Stage 2: Normalized');
+        if (res.status === 'Partially Matched (Normalized Inv)') counts.normalized++;
+        else if (res.status === 'Matched (Within Tolerance)' || res.status === 'Fully Matched') counts.tolerance++;
+        else if (res.status === 'Tax Head Mismatch (IGST vs CGST+SGST)') counts.taxHeadMismatch++;
+        else if (res.status === 'Invoice Date Mismatch') counts.dateMismatch++;
+        else counts.valueMismatch++;
       }
+    }
 
-      // Stage 5: Probable match (same supplier GSTIN & invoice date, different invoice no/amount -> NEVER auto-claimed!)
+    // Stage 3: Tolerance & Fuzzy Invoice No Match (e.g. prefix/year difference or 1-2 char typo where Taxable & Tax match within tolerance)
+    for (const p2b of portalRows) {
+      if (matched2bIds.has(p2b.id)) continue;
+      const g2bGstin = String(p2b.supplier_gstin || '').trim().toUpperCase();
+      const g2bNorm = normalizeInvoiceNumber(p2b.invoice_number);
+      const gTax = Number(p2b.igst_paise || 0) + Number(p2b.cgst_paise || 0) + Number(p2b.sgst_paise || 0) + Number(p2b.cess_paise || 0);
+      const fuzzyPur = purchases.find((p) => {
+        if (matchedPurchaseIds.has(p.id)) return false;
+        if (String(p.supplier_gstin || '').trim().toUpperCase() !== g2bGstin) return false;
+        const pTax = Number(p.source_igst_paise || 0) + Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0) + Number(p.source_cess_paise || 0);
+        const valClose =
+          Math.abs(Number(p.source_taxable_paise || 0) - Number(p2b.taxable_paise || 0)) <= tolerancePaise &&
+          Math.abs(pTax - gTax) <= tolerancePaise;
+        if (!valClose) return false;
+        const pNorm = normalizeInvoiceNumber(p.invoice_number);
+        return pNorm.endsWith(g2bNorm) || g2bNorm.endsWith(pNorm) || boundedEditDistance(pNorm, g2bNorm) <= 2;
+      });
+      if (fuzzyPur) {
+        applyMatch(p2b, fuzzyPur, 'Stage 3: Tolerance & Fuzzy Inv');
+        counts.tolerance++;
+      }
+    }
+
+    // Stage 4: Value + Exact Date Match (same Supplier GSTIN, Exact Date, Taxable & Tax match within tolerance even if Invoice No differs)
+    for (const p2b of portalRows) {
+      if (matched2bIds.has(p2b.id)) continue;
+      const g2bGstin = String(p2b.supplier_gstin || '').trim().toUpperCase();
+      const gTax = Number(p2b.igst_paise || 0) + Number(p2b.cgst_paise || 0) + Number(p2b.sgst_paise || 0) + Number(p2b.cess_paise || 0);
+      const valDatePur = purchases.find((p) => {
+        if (matchedPurchaseIds.has(p.id)) return false;
+        if (String(p.supplier_gstin || '').trim().toUpperCase() !== g2bGstin) return false;
+        if (p.invoice_date !== p2b.invoice_date) return false;
+        const pTax = Number(p.source_igst_paise || 0) + Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0) + Number(p.source_cess_paise || 0);
+        return (
+          Math.abs(Number(p.source_taxable_paise || 0) - Number(p2b.taxable_paise || 0)) <= tolerancePaise &&
+          Math.abs(pTax - gTax) <= tolerancePaise
+        );
+      });
+      if (valDatePur) {
+        applyMatch(
+          p2b,
+          valDatePur,
+          'Stage 4: Value & Date',
+          'Matched via Value & Date (Verify Inv No)',
+          `Invoice No differs (Books: "${valDatePur.invoice_number}" vs 2B: "${p2b.invoice_number}"), while Date, Taxable & GST match`
+        );
+        counts.valueDateMatched++;
+      }
+    }
+
+    // Stage 5: Probable Match (same Supplier GSTIN & same Date OR same Taxable Value, different Inv No -> NEVER auto-claimed!)
+    for (const p2b of portalRows) {
+      if (matched2bIds.has(p2b.id)) continue;
+      const g2bGstin = String(p2b.supplier_gstin || '').trim().toUpperCase();
       const probPur = purchases.find(
         (p) =>
           !matchedPurchaseIds.has(p.id) &&
-          (p.supplier_gstin || '').toUpperCase() === p2b.supplier_gstin.toUpperCase() &&
-          p.invoice_date === p2b.invoice_date
+          String(p.supplier_gstin || '').trim().toUpperCase() === g2bGstin &&
+          (p.invoice_date === p2b.invoice_date || Math.abs(Number(p.source_taxable_paise || 0) - Number(p2b.taxable_paise || 0)) <= tolerancePaise)
       );
-
       if (probPur) {
-        matchedPurchaseIds.add(probPur.id);
-        const taxableDiff = probPur.source_taxable_paise - p2b.taxable_paise;
-        const pTax = probPur.source_igst_paise + probPur.source_cgst_paise + probPur.source_sgst_paise + probPur.source_cess_paise;
-        const gTax = p2b.igst_paise + p2b.cgst_paise + p2b.sgst_paise + p2b.cess_paise;
+        const d = analyze2bVsPurchaseDiscrepancy(probPur, p2b, tolerancePaise);
+        applyMatch(
+          p2b,
+          probPur,
+          'Stage 5: Probable',
+          'Probable Match (Review Required)',
+          `Probable pairing — ${d.problemSummary}`
+        );
         counts.probable++;
+      }
+    }
 
-        db.prepare(
-          `UPDATE gstr2b_records SET match_stage = 'Stage 5: Probable', match_status = 'Probable Match (Review Required)', matched_purchase_id = ?, taxable_diff_paise = ?, tax_diff_paise = ? WHERE id = ?`
-        ).run(probPur.id, taxableDiff, pTax - gTax, p2b.id);
+    // Stage 6A: GSTR-2B -> Purchase Register Unmatched ("Missing in Purchase Register")
+    for (const p2b of portalRows) {
+      if (matched2bIds.has(p2b.id)) continue;
+      counts.missingInBooks++;
+      const gTax = Number(p2b.igst_paise || 0) + Number(p2b.cgst_paise || 0) + Number(p2b.sgst_paise || 0) + Number(p2b.cess_paise || 0);
+      const otherPurCnt = purchaseCountByGstin.get(String(p2b.supplier_gstin || '').toUpperCase()) || 0;
+      const reason =
+        otherPurCnt > 0
+          ? `Found in Official GSTR-2B but missing in Purchase Register (${otherPurCnt} other invoice(s) exist for this vendor — check omitted bill or different invoice no/period)`
+          : 'Found in Official GSTR-2B but missing in Purchase Register — verify goods/service receipt u/s 16(2)(b) before booking or keep IMS Pending';
 
-        // Recommend IMS Pending action on probable/mismatched portal invoice
+      db.prepare(
+        `UPDATE gstr2b_records
+         SET match_stage = 'Stage 6: Unmatched (2B → Books)', match_status = 'Missing in Purchase Register',
+             problem_category = 'Missing in Purchase Register', problem_summary = ?
+         WHERE id = ?`
+      ).run(reason, p2b.id);
+
+      db.prepare(
+        `INSERT OR IGNORE INTO ims_actions (gst_registration_id, return_period, gstr2b_record_id, supplier_gstin, supplier_name, invoice_number, invoice_date, total_tax_paise, recommended_action, reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)`
+      ).run(gstRegId, returnPeriod, p2b.id, p2b.supplier_gstin, p2b.supplier_name, p2b.invoice_number, p2b.invoice_date, gTax, reason);
+
+      db.prepare(
+        `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+         VALUES (?, ?, ?, ?, 'GSTR-2B Reconciliation', 'High', ?, ?, ?, ?, ?, 0, ?, ?, ?, 'Book valid omitted purchase invoice in ERP or reject/keep Pending in IMS Portal', 'Open')`
+      ).run(
+        `EXC-2B-NOBOOK-${gstRegId}-${p2b.id}`,
+        gstRegId,
+        getFinancialYearFromDate(p2b.invoice_date),
+        returnPeriod,
+        p2b.invoice_number,
+        p2b.invoice_date,
+        p2b.supplier_name,
+        p2b.source_filename,
+        p2b.source_row_number,
+        gTax,
+        -gTax,
+        reason
+      );
+    }
+
+    // Stage 6B: Purchase Register -> GSTR-2B Unmatched ("Missing in GSTR-2B")
+    for (const p of purchases) {
+      if (matchedPurchaseIds.has(p.id)) continue;
+      if (p.is_rcm_applicable) {
         db.prepare(
-          `INSERT OR IGNORE INTO ims_actions (gst_registration_id, return_period, gstr2b_record_id, supplier_gstin, supplier_name, invoice_number, invoice_date, total_tax_paise, recommended_action, reason)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 'Probable match / taxable variance vs purchase books — hold ITC pending verification')`
-        ).run(gstRegId, returnPeriod, p2b.id, p2b.supplier_gstin, p2b.supplier_name, p2b.invoice_number, p2b.invoice_date, gTax);
+          `UPDATE purchase_invoices
+           SET gstr2b_match_status = 'RCM Self-Assessed (Not in 2B)',
+               gstr2b_diff_reason = 'Reverse Charge supply u/s 9(3)/9(4) — ITC claimed via GSTR-3B cash payment, not supplier 2B'
+           WHERE id = ?`
+        ).run(p.id);
         continue;
       }
 
-      // Stage 6: Missing in Purchase Register
-      counts.missingInBooks++;
-      db.prepare(
-        `UPDATE gstr2b_records SET match_stage = 'Stage 6: Unmatched', match_status = 'Missing in Purchase Register' WHERE id = ?`
-      ).run(p2b.id);
-    }
+      counts.missingIn2B++;
+      const pTax = Number(p.source_igst_paise || 0) + Number(p.source_cgst_paise || 0) + Number(p.source_sgst_paise || 0) + Number(p.source_cess_paise || 0);
+      const supp2bCount = portalCountByGstin.get(String(p.supplier_gstin || '').toUpperCase()) || 0;
+      const reason =
+        portalRows.length === 0
+          ? 'Official GSTR-2B has not been uploaded for this GSTIN & period — upload GSTR-2B to verify ITC u/s 16(2)(aa)'
+          : !p.supplier_gstin
+            ? 'Missing Supplier GSTIN in Purchase Register — cannot match against Official GSTR-2B'
+            : supp2bCount > 0
+              ? `Supplier uploaded ${supp2bCount} other invoice(s) in GSTR-2B, but missed "${p.invoice_number}" — follow up for GSTR-1/IFF upload or check next month's 2B`
+              : `Supplier (${p.supplier_gstin}) has 0 invoices in Official GSTR-2B — supplier GSTR-1 not filed / IFF missed; ITC held u/s 16(2)(aa)`;
 
-    // Purchases not present in GSTR-2B
-    for (const p of purchases) {
-      if (!matchedPurchaseIds.has(p.id) && !p.is_rcm_applicable) {
-        counts.missingIn2B++;
+      db.prepare(
+        `UPDATE purchase_invoices
+         SET gstr2b_match_status = 'Missing in GSTR-2B', gstr2b_diff_reason = ?,
+             itc_eligibility_status = CASE WHEN sec17_5_blocked_flag = 1 THEN 'Blocked Sec 17(5)' WHEN gstin_valid_flag = 0 OR duplicate_claim_flag = 1 THEN 'Ineligible' ELSE 'Pending Supplier Reporting' END
+         WHERE id = ?`
+      ).run(reason, p.id);
+
+      db.prepare(
+        `UPDATE itc_register
+         SET gstr2b_record_id = NULL,
+             eligibility_status = CASE WHEN eligibility_status IN ('Reversed', 'Reclaimed', 'Blocked Sec 17(5)', 'Ineligible') THEN eligibility_status ELSE 'Pending Supplier Reporting' END
+         WHERE gst_registration_id = ? AND purchase_invoice_id = ?`
+      ).run(gstRegId, p.id);
+
+      if (portalRows.length > 0 && pTax > 0) {
+        db.prepare(
+          `INSERT OR IGNORE INTO audit_exceptions (exception_code, gst_registration_id, financial_year, return_period, audit_category, severity, invoice_number, invoice_date, party_name, source_filename, worksheet_name, source_row_number, original_value_paise, expected_value_paise, difference_paise, reason, corrective_action, status)
+           VALUES (?, ?, ?, ?, 'GSTR-2B Reconciliation', 'Critical', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Hold ITC u/s 16(2)(aa) & Rule 36(4) and follow up with supplier to report invoice in GSTR-1', 'Open')`
+        ).run(
+          `EXC-2B-MISS2B-${gstRegId}-${p.id}`,
+          gstRegId,
+          p.financial_year,
+          returnPeriod,
+          p.invoice_number,
+          p.invoice_date,
+          p.supplier_name,
+          p.source_filename,
+          p.worksheet_name,
+          p.source_row_number,
+          pTax,
+          pTax,
+          reason
+        );
       }
     }
 
     logAuditEvent(actorUserId, actorUsername, 'RUN_GSTR2B_RECON', 'gstr2b_records', `${gstRegId}:${returnPeriod}`, null, counts);
-    return counts;
+    return { ...counts, purchaseVerification };
   });
 
   return tx();
@@ -1783,8 +2556,8 @@ export function runMandatoryCrossVerification(gstRegId: number, returnPeriod: st
     { code: 'AUD-003', title: 'IRN portal vs sales & discount registers', obj: 'B2B/SEZ invoices & GST credit notes IRN total-value reconciliation', books: irnRequiredBooksTotal, comp: activeIrnsTotal, exc: openIrnExcCount || b2bMissingIrn },
     { code: 'AUD-004', title: 'Discount register vs credit notes', obj: 'Commercial vs GST discount adjustment', books: discounts.reduce((a, d) => a + d.gst_adjustable_value_paise, 0), comp: cns.filter((c) => c.reduces_gst_liability).reduce((a, c) => a + c.taxable_paise, 0) + gstDiscounts.reduce((a, d) => a + d.gst_adjustable_value_paise, 0), exc: doubleDedDiscounts },
     { code: 'AUD-005', title: 'Credit notes vs original invoices', obj: 'Validity and invoice linkage', books: cns.length * 100, comp: cns.filter((c) => Boolean(c.original_invoice_number)).length * 100, exc: cns.filter((c) => !c.original_invoice_number).length },
-    { code: 'AUD-006', title: 'Purchase register vs GSTR-2B', obj: '6-stage portal invoice matching', books: purTax, comp: g2bTax, exc: gstr2b.filter((g) => g.match_status !== 'Fully Matched').length },
-    { code: 'AUD-007', title: 'Purchase register vs ITC register', obj: 'ITC eligibility & Sec 17(5) control', books: purTax, comp: eligibleItc, exc: itcRows.filter((i) => i.eligibility_status === 'Pending Verification').length },
+    { code: 'AUD-006', title: 'Purchase register vs GSTR-2B', obj: 'Bidirectional 6-stage portal invoice matching', books: purTax, comp: g2bTax, exc: gstr2b.filter((g) => !['Fully Matched', 'Matched (Within Tolerance)', 'Partially Matched (Normalized Inv)', 'Matched via Value & Date (Verify Inv No)', 'Manually Approved Match'].includes(g.match_status)).length + purchases.filter((p) => !p.is_rcm_applicable && p.gstr2b_match_status === 'Missing in GSTR-2B').length },
+    { code: 'AUD-007', title: 'Purchase register vs ITC register', obj: 'ITC eligibility, Rule 36(4) & Sec 17(5) control', books: purTax, comp: eligibleItc, exc: itcRows.filter((i) => ['Pending Verification', 'Pending Supplier Reporting'].includes(i.eligibility_status)).length },
     { code: 'AUD-008', title: 'GSTR-2B vs GSTR-3B', obj: 'ITC reconciliation (Table 4C)', books: g2bTax + isdPostedItcTax, comp: g3bItc, exc: 0 },
     { code: 'AUD-009', title: 'GSTR-1/1A vs GSTR-3B', obj: 'Output tax liability reconciliation', books: g1OutTax, comp: g3b31aTax, exc: 0 },
     { code: 'AUD-010', title: 'Stock transfers vs branch receipts', obj: 'Factory-to-depot & intra-GSTIN reconciliation', books: allStockTransfers.reduce((a, s) => a + s.taxable_paise, 0), comp: allStockTransfers.filter((s) => s.receipt_confirmed).reduce((a, s) => a + s.taxable_paise, 0), exc: unconfirmedTransfers },
